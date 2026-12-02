@@ -16,6 +16,8 @@ on:
       - ".github/workflows/extract-api.yml"
 
 permissions:
+  # Lets the job start test.yml on the bot branch.
+  actions: write
   contents: write
   pull-requests: write
 
@@ -169,6 +171,7 @@ jobs:
             extracted
             git -C "$bot" commit -m "chore: update extracted Typesense API artifacts"
             git -C "$bot" push --force origin "$BOT_BRANCH"
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -189,7 +192,8 @@ jobs:
             fi
           fi
 
-          # test.yml checks output/ byte for byte against this code, so commit any difference.
+          # test.yml, started on this branch below, checks output/ byte for byte against this
+          # code, so commit any difference.
           extracted
           git -C "$bot" diff --cached --quiet || git -C "$bot" commit -m "chore: update extracted Typesense API artifacts"
 
@@ -197,7 +201,14 @@ jobs:
             echo "The open pull request is already up to date."
           else
             git -C "$bot" push origin "$BOT_BRANCH"
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
           fi
+
+      # A push made with github.token starts no workflow run, but a dispatch does. Without this,
+      # test.yml would never check the bot branch's output/ or its gaps against openapi.yml.
+      - name: Start test.yml on the bot branch
+        if: steps.bot_branch.outputs.pushed == 'true'
+        run: gh workflow run test.yml --repo "$GITHUB_REPOSITORY" --ref "$BOT_BRANCH"
 
       # The report compares with the base branch, which can move while the branch doesn't.
       - name: Open or update the pull request
