@@ -3536,7 +3536,7 @@ components:
             If you have some curation sets defined but want to disable all of them during
             query time, you can do that by setting this parameter to false
           type: boolean
-          default: false
+          default: true
 
         prioritize_exact_match:
           description: >
@@ -4016,7 +4016,7 @@ components:
             If you have some curation sets defined but want to disable all of them during
             query time, you can do that by setting this parameter to false
           type: boolean
-          default: false
+          default: true
 
         prioritize_exact_match:
           description: >
