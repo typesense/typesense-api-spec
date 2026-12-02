@@ -24,6 +24,7 @@ const baseConfig: ExtractorConfig = {
   includeHelpers: [],
   overrides: [],
   debug: { enabled: false, routeFilter: undefined },
+  specGaps: { allow: [] },
 };
 
 const param = (

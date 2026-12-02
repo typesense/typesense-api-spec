@@ -3,7 +3,8 @@
 import { parseArgs } from "node:util";
 import { runExtraction } from "./index.js";
 import { runSemanticDiff } from "./semantic-diff.js";
-import type { CommandLineOptions, SemanticDiffCliOptions, CliOptions } from "./types.js";
+import { renderSpecGapsSummary, runSpecGaps } from "./spec-gaps.js";
+import type { CommandLineOptions, SemanticDiffCliOptions, CliOptions, SpecGapsCliOptions } from "./types.js";
 
 async function main(): Promise<void> {
   const options = parseCli(process.argv.slice(2));
@@ -15,6 +16,15 @@ async function main(): Promise<void> {
       );
     } else {
       process.stdout.write(`Extracted ${spec.routes.length} routes with ${spec.diagnostics.length} diagnostics.\n`);
+    }
+    return;
+  }
+
+  if (options.command === "spec-gaps") {
+    const report = await runSpecGaps(options);
+    process.stdout.write(renderSpecGapsSummary(report));
+    if (report.unexplained.length > 0 || report.stale.length > 0) {
+      process.exitCode = 1;
     }
     return;
   }
@@ -38,6 +48,9 @@ function parseCli(argv: readonly string[]): CommandLineOptions {
   }
   if (command === "semantic-diff") {
     return parseSemanticDiffCli(commandArgs);
+  }
+  if (command === "spec-gaps") {
+    return parseSpecGapsCli(commandArgs);
   }
   throw new Error(`Unknown command: ${command}`);
 }
@@ -111,6 +124,34 @@ function parseSemanticDiffCli(argv: readonly string[]): SemanticDiffCliOptions {
     command: "semantic-diff",
     previousPath: values.previous,
     nextPath: values.next,
+    jsonOutputPath: values["json-output"],
+    markdownOutputPath: values["markdown-output"],
+  };
+}
+
+function parseSpecGapsCli(argv: readonly string[]): SpecGapsCliOptions {
+  const { values, positionals } = parseArgs({
+    args: [...argv],
+    allowPositionals: true,
+    options: {
+      spec: { type: "string" },
+      extracted: { type: "string" },
+      config: { type: "string" },
+      "json-output": { type: "string" },
+      "markdown-output": { type: "string" },
+    },
+    strict: true,
+  });
+
+  if (positionals.length > 0) {
+    throw new Error(`Unknown arguments: ${positionals.join(" ")}`);
+  }
+
+  return {
+    command: "spec-gaps",
+    specPath: values.spec ?? "openapi.yml",
+    configPath: values.config ?? "./config.json",
+    extractedPath: values.extracted,
     jsonOutputPath: values["json-output"],
     markdownOutputPath: values["markdown-output"],
   };

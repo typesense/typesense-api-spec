@@ -4,7 +4,7 @@ import { extractorConfigSchema } from "./config-schema.js";
 import type { ParsedExtractorConfig } from "./config-schema.js";
 import type { CliOptions, ExtractorConfig } from "./types.js";
 
-export async function loadConfig(configPath: string, cliOptions: CliOptions): Promise<ExtractorConfig> {
+export async function loadConfig(configPath: string, cliOptions: Partial<CliOptions> = {}): Promise<ExtractorConfig> {
   const absoluteConfigPath = path.resolve(configPath);
   const configDir = path.dirname(absoluteConfigPath);
   const explorer = cosmiconfig("typesense-api-extractor", {
@@ -48,6 +48,9 @@ export async function loadConfig(configPath: string, cliOptions: CliOptions): Pr
     debug: {
       enabled: cliOptions.verbose || parsedConfig.debug.enabled,
       routeFilter: cliOptions.debugRoute ?? parsedConfig.debug.route_filter,
+    },
+    specGaps: {
+      allow: parsedConfig.spec_gaps.allow,
     },
   };
 }

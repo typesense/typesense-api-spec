@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { LATEST_RELEASE } from "./source.js";
-import { HttpMethodMap } from "./types.js";
+import { describeSpecGap, HttpMethodMap, specGapKey } from "./types.js";
+import type { SpecGapAllowance } from "./types.js";
 
 export const httpMethodSchema = z.nativeEnum(HttpMethodMap);
 
@@ -18,6 +19,49 @@ export const routeOverrideSchema = z.object({
   skip: z.boolean().optional(),
   removeParams: z.array(z.string().min(1)).optional(),
   addParams: z.array(routeOverrideParameterSchema).optional(),
+});
+
+/**
+ * `{ route, reason }` allows a route gap and `{ route, location, path, reason }` a param gap. One
+ * object rather than a union of two, because zod reports a union's error from the option that
+ * only rejected a key, which blames `location` when `path` is what's missing.
+ */
+const specGapAllowanceSchema = z
+  .object({
+    route: z.string().min(1),
+    location: z.enum(["query", "body"]).optional(),
+    path: z.string().min(1).optional(),
+    reason: z.string().min(1),
+  })
+  .strict()
+  .transform(({ route, location, path, reason }, context): SpecGapAllowance => {
+    if (location !== undefined && path !== undefined) {
+      return { route, location, path, reason };
+    }
+    if (location === undefined && path === undefined) {
+      return { route, reason };
+    }
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "A param entry needs both location and path, and a route entry neither",
+      fatal: true,
+    });
+    return z.NEVER;
+  });
+
+const specGapAllowListSchema = z.array(specGapAllowanceSchema).superRefine((entries, context) => {
+  const seen = new Set<string>();
+  entries.forEach((entry, index) => {
+    const key = JSON.stringify(specGapKey(entry));
+    if (seen.has(key)) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [index],
+        message: `Duplicate entry for ${describeSpecGap(entry)}`,
+      });
+    }
+    seen.add(key);
+  });
 });
 
 export const extractorConfigSchema = z
@@ -50,6 +94,15 @@ export const extractorConfigSchema = z
       })
       .default({
         enabled: false,
+      }),
+    /** What the extraction has and openapi.yml leaves out on purpose, each with a reason. */
+    spec_gaps: z
+      .object({
+        allow: specGapAllowListSchema.default([]),
+      })
+      .strict()
+      .default({
+        allow: [],
       }),
   })
   .strict();
