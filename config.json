@@ -10,5 +10,481 @@
     "paths": ["/proxy", "/proxy_sse", "/operations/reset_peers", "/limits"],
     "params": ["_ArraySize_", "_original_nl_query", "raw_query"]
   },
-  "overrides": []
+  "overrides": [],
+  "spec_gaps": {
+    "allow": [
+      {
+        "route": "DELETE /collections/:collection/documents",
+        "location": "query",
+        "path": "return_doc",
+        "reason": "Not in the v30.2 docs for this endpoint, left out in #122."
+      },
+      {
+        "route": "DELETE /collections/:collection/documents",
+        "location": "query",
+        "path": "return_id",
+        "reason": "Not in the v30.2 docs for this endpoint, left out in #122."
+      },
+      {
+        "route": "DELETE /collections/:collection/documents",
+        "location": "query",
+        "path": "top_k_by",
+        "reason": "Not in the v30.2 docs, left out in #122."
+      },
+      {
+        "route": "DELETE /collections/:collection/documents",
+        "location": "query",
+        "path": "validate_field_names",
+        "reason": "Not in the v30.2 docs for this endpoint, left out in #122."
+      },
+      {
+        "route": "DELETE /personalization/models/:id",
+        "reason": "Mentioned only in the v30.2 release notes."
+      },
+      {
+        "route": "DELETE /stemming/dictionaries/:id",
+        "reason": "Listed only in the v30.2 API key actions table."
+      },
+      {
+        "route": "GET /collections/:collection/documents/export",
+        "location": "query",
+        "path": "batch_size",
+        "reason": "Not in the v30.2 docs for this endpoint, left out in #122."
+      },
+      {
+        "route": "GET /collections/:collection/documents/export",
+        "location": "query",
+        "path": "validate_field_names",
+        "reason": "Not in the v30.2 docs for this endpoint, left out in #122."
+      },
+      {
+        "route": "GET /collections/:collection/documents/search",
+        "location": "query",
+        "path": "conversation_stream",
+        "reason": "Not in the v30.2 docs for this endpoint, left out in #121."
+      },
+      {
+        "route": "GET /collections/:collection/documents/search",
+        "location": "query",
+        "path": "diversity_limit",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "GET /collections/:collection/documents/search",
+        "location": "query",
+        "path": "personalization_event_name",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "GET /collections/:collection/documents/search",
+        "location": "query",
+        "path": "personalization_item_field",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "GET /collections/:collection/documents/search",
+        "location": "query",
+        "path": "personalization_model_id",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "GET /collections/:collection/documents/search",
+        "location": "query",
+        "path": "personalization_n_events",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "GET /collections/:collection/documents/search",
+        "location": "query",
+        "path": "personalization_type",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "GET /collections/:collection/documents/search",
+        "location": "query",
+        "path": "personalization_user_field",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "GET /collections/:collection/documents/search",
+        "location": "query",
+        "path": "personalization_user_id",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "GET /collections/:collection/documents/search",
+        "location": "query",
+        "path": "rank_tokens_by",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "GET /collections/:collection/documents/search",
+        "location": "query",
+        "path": "x-typesense-user-id",
+        "reason": "Documented, missing from the spec."
+      },
+      {
+        "route": "GET /curation_sets/:name/items",
+        "location": "query",
+        "path": "limit",
+        "reason": "Not in the v30.2 docs, left out in #123."
+      },
+      {
+        "route": "GET /curation_sets/:name/items",
+        "location": "query",
+        "path": "offset",
+        "reason": "Not in the v30.2 docs, left out in #123."
+      },
+      {
+        "route": "GET /debug",
+        "location": "query",
+        "path": "log_inflight_queries",
+        "reason": "Not in the v30.2 docs."
+      },
+      {
+        "route": "GET /health_with_rusage",
+        "reason": "Not in the v30.2 docs."
+      },
+      {
+        "route": "GET /personalization/models",
+        "reason": "Mentioned only in the v30.2 release notes."
+      },
+      {
+        "route": "GET /personalization/models/:id",
+        "reason": "Mentioned only in the v30.2 release notes."
+      },
+      {
+        "route": "GET /status",
+        "reason": "Not in the v30.2 docs."
+      },
+      {
+        "route": "GET /synonym_sets/:name/items",
+        "location": "query",
+        "path": "limit",
+        "reason": "Not in the v30.2 docs, left out in #123."
+      },
+      {
+        "route": "GET /synonym_sets/:name/items",
+        "location": "query",
+        "path": "offset",
+        "reason": "Not in the v30.2 docs, left out in #123."
+      },
+      {
+        "route": "PATCH /collections/:collection",
+        "location": "body",
+        "path": "fields[].embed.mapping",
+        "reason": "Not in the v30.2 docs, left out in #122."
+      },
+      {
+        "route": "PATCH /collections/:collection",
+        "location": "body",
+        "path": "fields[].embed.model_config.path",
+        "reason": "Not in the v30.2 docs, left out in #122."
+      },
+      {
+        "route": "PATCH /collections/:collection",
+        "location": "body",
+        "path": "fields[].embed.model_config.personalization_embedding_type",
+        "reason": "Not in the v30.2 docs, left out in #122."
+      },
+      {
+        "route": "PATCH /collections/:collection",
+        "location": "body",
+        "path": "fields[].embed.model_config.personalization_model_id",
+        "reason": "Not in the v30.2 docs, left out in #122."
+      },
+      {
+        "route": "PATCH /collections/:collection",
+        "location": "body",
+        "path": "fields[].embed.model_config.personalization_type",
+        "reason": "Not in the v30.2 docs, left out in #122."
+      },
+      {
+        "route": "PATCH /collections/:collection",
+        "location": "body",
+        "path": "fields[].nested",
+        "reason": "Not in the v30.2 docs."
+      },
+      {
+        "route": "PATCH /collections/:collection",
+        "location": "body",
+        "path": "fields[].nested_array",
+        "reason": "Not in the v30.2 docs."
+      },
+      {
+        "route": "PATCH /collections/:collection/documents",
+        "location": "query",
+        "path": "dirty_values",
+        "reason": "Left out in #122, though the v30.2 docs allow it on every document write endpoint."
+      },
+      {
+        "route": "PATCH /collections/:collection/documents",
+        "location": "query",
+        "path": "validate_field_names",
+        "reason": "Not in the v30.2 docs for this endpoint, left out in #122."
+      },
+      {
+        "route": "POST /analytics/aggregate_events",
+        "reason": "Not in the v30.2 docs."
+      },
+      {
+        "route": "POST /analytics/events",
+        "location": "body",
+        "path": "data.filter_by",
+        "reason": "Not in the v30.2 docs, left out in #123."
+      },
+      {
+        "route": "POST /analytics/events",
+        "location": "body",
+        "path": "data.query",
+        "reason": "Not in the v30.2 docs, left out in #123."
+      },
+      {
+        "route": "POST /analytics/events",
+        "location": "body",
+        "path": "data.timestamp",
+        "reason": "Not in the v30.2 docs, left out in #123."
+      },
+      {
+        "route": "POST /collections",
+        "location": "body",
+        "path": "fields[].embed.mapping",
+        "reason": "Not in the v30.2 docs, left out in #122."
+      },
+      {
+        "route": "POST /collections",
+        "location": "body",
+        "path": "fields[].embed.model_config.path",
+        "reason": "Not in the v30.2 docs, left out in #122."
+      },
+      {
+        "route": "POST /collections",
+        "location": "body",
+        "path": "fields[].embed.model_config.personalization_embedding_type",
+        "reason": "Not in the v30.2 docs, left out in #122."
+      },
+      {
+        "route": "POST /collections",
+        "location": "body",
+        "path": "fields[].embed.model_config.personalization_model_id",
+        "reason": "Not in the v30.2 docs, left out in #122."
+      },
+      {
+        "route": "POST /collections",
+        "location": "body",
+        "path": "fields[].embed.model_config.personalization_type",
+        "reason": "Not in the v30.2 docs, left out in #122."
+      },
+      {
+        "route": "POST /collections",
+        "location": "body",
+        "path": "fields[].nested",
+        "reason": "Not in the v30.2 docs."
+      },
+      {
+        "route": "POST /collections",
+        "location": "body",
+        "path": "fields[].nested_array",
+        "reason": "Not in the v30.2 docs."
+      },
+      {
+        "route": "POST /collections",
+        "location": "body",
+        "path": "num_memory_shards",
+        "reason": "Not in the v30.2 docs, left out in #122."
+      },
+      {
+        "route": "POST /config",
+        "location": "body",
+        "path": "cache-num-entries",
+        "reason": "Documented only as a startup flag in the v30.2 docs."
+      },
+      {
+        "route": "POST /config",
+        "location": "body",
+        "path": "embedding-cache-num-entries",
+        "reason": "Documented only as a startup flag in the v30.2 docs."
+      },
+      {
+        "route": "POST /config",
+        "location": "body",
+        "path": "enable-search-logging",
+        "reason": "Documented only as a startup flag in the v30.2 docs."
+      },
+      {
+        "route": "POST /config",
+        "location": "body",
+        "path": "healthy-read-lag",
+        "reason": "Documented only as a startup flag in the v30.2 docs."
+      },
+      {
+        "route": "POST /config",
+        "location": "body",
+        "path": "healthy-write-lag",
+        "reason": "Documented only as a startup flag in the v30.2 docs."
+      },
+      {
+        "route": "POST /config",
+        "location": "body",
+        "path": "log-slow-searches-time-ms",
+        "reason": "Documented, missing from the spec."
+      },
+      {
+        "route": "POST /config",
+        "location": "body",
+        "path": "skip-writes",
+        "reason": "Documented only as a startup flag in the v30.2 docs."
+      },
+      {
+        "route": "POST /conversations/models",
+        "location": "body",
+        "path": "input_guardrail_prompt",
+        "reason": "Not in the v30.2 docs, left out in #123."
+      },
+      {
+        "route": "POST /health",
+        "reason": "Not in the v30.2 docs."
+      },
+      {
+        "route": "POST /multi_search",
+        "location": "body",
+        "path": "searches[].diversity_limit",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "POST /multi_search",
+        "location": "body",
+        "path": "searches[].personalization_event_name",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "POST /multi_search",
+        "location": "body",
+        "path": "searches[].personalization_item_field",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "POST /multi_search",
+        "location": "body",
+        "path": "searches[].personalization_model_id",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "POST /multi_search",
+        "location": "body",
+        "path": "searches[].personalization_n_events",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "POST /multi_search",
+        "location": "body",
+        "path": "searches[].personalization_type",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "POST /multi_search",
+        "location": "body",
+        "path": "searches[].personalization_user_field",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "POST /multi_search",
+        "location": "body",
+        "path": "searches[].personalization_user_id",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "POST /multi_search",
+        "location": "body",
+        "path": "searches[].rank_tokens_by",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "POST /multi_search",
+        "location": "body",
+        "path": "searches[].x-typesense-user-id",
+        "reason": "Documented, missing from the spec."
+      },
+      {
+        "route": "POST /multi_search",
+        "location": "query",
+        "path": "diversity_limit",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "POST /multi_search",
+        "location": "query",
+        "path": "personalization_event_name",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "POST /multi_search",
+        "location": "query",
+        "path": "personalization_item_field",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "POST /multi_search",
+        "location": "query",
+        "path": "personalization_model_id",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "POST /multi_search",
+        "location": "query",
+        "path": "personalization_n_events",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "POST /multi_search",
+        "location": "query",
+        "path": "personalization_type",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "POST /multi_search",
+        "location": "query",
+        "path": "personalization_user_field",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "POST /multi_search",
+        "location": "query",
+        "path": "personalization_user_id",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "POST /multi_search",
+        "location": "query",
+        "path": "rank_tokens_by",
+        "reason": "Not in the v30.2 docs, left out in #121."
+      },
+      {
+        "route": "POST /multi_search",
+        "location": "query",
+        "path": "x-typesense-user-id",
+        "reason": "Documented, missing from the spec."
+      },
+      {
+        "route": "POST /personalization/models",
+        "reason": "Mentioned only in the v30.2 release notes."
+      },
+      {
+        "route": "POST /stemming/dictionaries/import",
+        "location": "query",
+        "path": "batch_size",
+        "reason": "Not in the v30.2 docs for this endpoint."
+      },
+      {
+        "route": "PUT /conversations/models/:id",
+        "location": "body",
+        "path": "input_guardrail_prompt",
+        "reason": "Not in the v30.2 docs, left out in #123."
+      },
+      {
+        "route": "PUT /personalization/models/:id",
+        "reason": "Mentioned only in the v30.2 release notes."
+      }
+    ]
+  }
 }
