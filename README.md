@@ -39,6 +39,9 @@ bun src/cli.ts extract --source-branch "$(jq -r .sourceBranch output/typesense_a
 
 # Compare two extracted specs.
 bun src/cli.ts semantic-diff --previous old.json --next new.json --markdown-output diff.md
+
+# List what output/ has and openapi.yml lacks. See "Spec gaps" below.
+bun run spec-gaps
 ```
 
 To also run the integration tests, which extract from real source without using the network, clone Typesense into the gitignored `tmp/` folder. They skip without it.
@@ -46,3 +49,21 @@ To also run the integration tests, which extract from real source without using 
 ```bash
 git clone https://github.com/typesense/typesense tmp/typesense
 ```
+
+### Spec gaps
+
+`bun run spec-gaps` compares the extraction in `output/` with `openapi.yml`. It lists each route, query param and body param that the extraction has and `openapi.yml` lacks. It fails when a gap has no entry in `spec_gaps.allow` in `config.json`. It also fails when an entry matches no gap, so the list holds only what `openapi.yml` still lacks. `test.yml` runs it on every push and pull request, and writes the report to the run's summary.
+
+When it fails on a gap, add the route or param to `openapi.yml`. If it's left out on purpose, add an allowlist entry with the reason instead:
+
+```json
+{ "route": "GET /debug", "location": "query", "path": "log_inflight_queries", "reason": "Not in the v30.2 docs." }
+```
+
+- `route` is the method and the path as `output/` writes them, with `:name` path params.
+- `location` is `query` or `body`. `path` is the param's `canonicalPath` from `output/`, such as `fields[].embed.mapping`.
+- An entry without `location` and `path` covers a route that `openapi.yml` doesn't have. The route's params need no entries of their own.
+
+When it fails on a stale entry, `openapi.yml` has that route or param now, or the extraction no longer has it. Delete the entry.
+
+GitHub starts no workflow run for a push or pull request made with a workflow's own token. So after each push to the bot branch, the nightly workflow starts `test.yml` there with a dispatch, and the bot pull request shows whether the new extraction passes. To fix a failure on the bot pull request, push the `openapi.yml` edit or the allowlist entry to its branch.

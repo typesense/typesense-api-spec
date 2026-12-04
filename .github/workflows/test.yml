@@ -1,6 +1,7 @@
 name: Test Extractor
 
-on: [push, pull_request]
+# extract-api.yml dispatches this on its bot branch, because its pushes start no runs.
+on: [push, pull_request, workflow_dispatch]
 
 permissions:
   contents: read
@@ -39,3 +40,6 @@ jobs:
 
       - name: Test
         run: bun test
+
+      - name: Compare the extraction with openapi.yml
+        run: bun src/cli.ts spec-gaps --markdown-output "$GITHUB_STEP_SUMMARY"

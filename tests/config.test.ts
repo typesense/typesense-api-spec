@@ -40,6 +40,7 @@ describe("loadConfig", () => {
     expect(config.maxCallDepth).toBe(8);
     expect(config.outputPath).toBe(path.join(dir, "output/typesense_api_spec.json"));
     expect(config.diagnosticsOutputPath).toBe(path.join(dir, "output/typesense_api_diagnostics.json"));
+    expect(config.specGaps).toEqual({ allow: [] });
   });
 
   test("command-line options take precedence over the file", async () => {
@@ -80,6 +81,21 @@ describe("loadConfig", () => {
   test("names the field that has the wrong type", async () => {
     const message = await rejectionMessage(loadConfig(await writeConfig({ max_call_depth: "four" }), noCliOptions));
     expect(message).toContain("Error for config field 'max_call_depth'");
+  });
+
+  test("rejects an allowlist entry with a location but no path", async () => {
+    const configPath = await writeConfig({
+      spec_gaps: { allow: [{ route: "GET /a", location: "query", reason: "internal" }] },
+    });
+    expect(await rejectionMessage(loadConfig(configPath))).toContain("Error for config field 'spec_gaps.allow.0'");
+  });
+
+  test("rejects two allowlist entries for the same gap, naming it", async () => {
+    const entry = { route: "GET /a", location: "query", path: "q", reason: "internal" };
+    const configPath = await writeConfig({ spec_gaps: { allow: [entry, { ...entry, reason: "unused" }] } });
+    expect(await rejectionMessage(loadConfig(configPath))).toContain(
+      "Error for config field 'spec_gaps.allow.1': Duplicate entry for GET /a query q",
+    );
   });
 
   test("accepts the repository's own config", async () => {

@@ -19,6 +19,7 @@
     "spec:bundle": "redocly bundle openapi.yml --output bundled-openapi.yml",
     "extract": "bun src/cli.ts extract",
     "semantic-diff": "bun src/cli.ts semantic-diff",
+    "spec-gaps": "bun src/cli.ts spec-gaps",
     "check": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint .",
     "format": "prettier --write .",

@@ -103,6 +103,39 @@ export interface ApiSpec {
   readonly diagnostics: readonly ApiDiagnostic[];
 }
 
+export type SpecGapLocation = "query" | "body";
+
+/** Something the extraction has and openapi.yml lacks. A route gap stands in for all of its params. */
+export type SpecGap =
+  /** `GET /status`: the method and the extractor's path template, as in output/. */
+  | { readonly route: string }
+  /** `path` is the param's canonicalPath. */
+  | { readonly route: string; readonly location: SpecGapLocation; readonly path: string };
+
+/** An allowlist entry: a gap, and why openapi.yml leaves it out. */
+export type SpecGapAllowance = SpecGap & { readonly reason: string };
+
+export interface SpecGapsReport {
+  /** Gaps that no allowlist entry covers. */
+  readonly unexplained: readonly SpecGap[];
+  /** Allowlist entries that match no gap. */
+  readonly stale: readonly SpecGapAllowance[];
+  /** Allowlist entries that match a gap. */
+  readonly allowed: readonly SpecGapAllowance[];
+}
+
+/** Identifies a gap, or the gap an allowlist entry explains. Matching and sorting both go by it. */
+export function specGapKey(gap: SpecGap): readonly [route: string, location: string, path: string] {
+  return "location" in gap ? [gap.route, gap.location, gap.path] : [gap.route, "", ""];
+}
+
+/** Names a gap in messages, such as `GET /collections query limit`. */
+export function describeSpecGap(gap: SpecGap): string {
+  return specGapKey(gap)
+    .filter((part) => part !== "")
+    .join(" ");
+}
+
 export type RouteOverrideParameter = ConfigRouteOverrideParameter;
 export type RouteOverride = ConfigRouteOverride;
 export type { ParameterLocation };
@@ -129,6 +162,9 @@ export interface ExtractorConfig {
   readonly includeHelpers: readonly string[];
   readonly overrides: readonly RouteOverride[];
   readonly debug: DebugConfig;
+  readonly specGaps: {
+    readonly allow: readonly SpecGapAllowance[];
+  };
 }
 
 export interface CliOptions {
@@ -153,7 +189,17 @@ export interface SemanticDiffCliOptions {
   readonly markdownOutputPath: string | undefined;
 }
 
-export type CommandLineOptions = CliOptions | SemanticDiffCliOptions;
+export interface SpecGapsCliOptions {
+  readonly command: "spec-gaps";
+  readonly specPath: string;
+  readonly configPath: string;
+  /** Defaults to the config's `output_path`. */
+  readonly extractedPath: string | undefined;
+  readonly jsonOutputPath: string | undefined;
+  readonly markdownOutputPath: string | undefined;
+}
+
+export type CommandLineOptions = CliOptions | SemanticDiffCliOptions | SpecGapsCliOptions;
 
 export interface RouteRegistration {
   readonly method: HttpMethod;
