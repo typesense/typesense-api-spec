@@ -10,7 +10,7 @@ import type {
   TypePrimitives,
   ValueType,
 } from "../types.js";
-import { findCallDefinition } from "./calls.js";
+import { bindArguments, findCallDefinition } from "./calls.js";
 import type { CallScope } from "./calls.js";
 import type { ParameterCollector } from "./collector.js";
 import {
@@ -1038,16 +1038,9 @@ function collectHelperCallExpression(
     return;
   }
 
+  const { pairs, boundStrings } = bindArguments(callInfo, helperDefinition, state.constants);
   const nextAliases = new Map<string, AliasTarget>();
-  const boundStrings = new Map<string, string>();
-  helperDefinition.parameters.forEach((parameter, parameterIndex) => {
-    const argument = callInfo.arguments[parameterIndex];
-    if (argument === undefined || parameter.name.length === 0) return;
-    const boundString =
-      isStringType(parameter.typeText) ? resolveStringTokenNode(argument, state.constants) : undefined;
-    if (boundString !== undefined) {
-      boundStrings.set(parameter.name, boundString);
-    }
+  pairs.forEach(({ parameter, argument }) => {
     const resolved = resolveExpressionNode(argument, state.aliases, state.constants);
     if (resolved === undefined || !canReceiveAlias(parameter.typeText, resolved)) return;
     nextAliases.set(parameter.name, resolved);
@@ -1171,10 +1164,6 @@ function canReceiveAlias(typeText: string, target: AliasTarget): boolean {
     return (target.location === "params-root" || target.location === "query-root") && target.segments.length === 0;
   }
   return /json|iteration_proxy|\bauto\b/.test(typeText) || /^(?:const\s+)?[A-Z]$/.test(typeText.trim());
-}
-
-function isStringType(typeText: string): boolean {
-  return typeText.includes("string") || typeText.includes("char");
 }
 
 function addParameter(

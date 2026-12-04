@@ -1,5 +1,6 @@
 import type { SyntaxNode } from "tree-sitter";
-import type { FunctionDefinition } from "../types.js";
+import type { FunctionDefinition, FunctionParameter } from "../types.js";
+import { resolveStringTokenNode } from "./resolution.js";
 import { parseCallExpressionNode, unwrapExpressionNode } from "./syntax.js";
 import type { ParsedCall } from "./syntax.js";
 
@@ -154,4 +155,34 @@ function lookupInCurrentClass(
 /** `std::set<std::string>`, `nlohmann::json`; not a smart pointer to a codebase class. */
 function isLibraryType(typeText: string | undefined): boolean {
   return typeText !== undefined && /^(?:const\s+)?(?:std|nlohmann)::(?!shared_ptr|unique_ptr)/.test(typeText.trim());
+}
+
+export interface BoundArguments {
+  /** Each named parameter that receives an argument, with that argument, in parameter order. */
+  readonly pairs: readonly { readonly parameter: FunctionParameter; readonly argument: SyntaxNode }[];
+  /** The value of each string parameter whose argument is a known string. */
+  readonly boundStrings: ReadonlyMap<string, string>;
+}
+
+export function bindArguments(
+  call: ParsedCall,
+  definition: FunctionDefinition,
+  constants: ReadonlyMap<string, string>,
+): BoundArguments {
+  const pairs = definition.parameters.flatMap((parameter, index) => {
+    const argument = call.arguments[index];
+    return argument === undefined || parameter.name.length === 0 ? [] : [{ parameter, argument }];
+  });
+  const boundStrings = new Map<string, string>();
+  pairs.forEach(({ parameter, argument }) => {
+    const value = isStringType(parameter.typeText) ? resolveStringTokenNode(argument, constants) : undefined;
+    if (value !== undefined) {
+      boundStrings.set(parameter.name, value);
+    }
+  });
+  return { pairs, boundStrings };
+}
+
+function isStringType(typeText: string): boolean {
+  return typeText.includes("string") || typeText.includes("char");
 }
