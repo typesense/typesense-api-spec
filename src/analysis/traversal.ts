@@ -10,6 +10,8 @@ import type {
   TypePrimitives,
   ValueType,
 } from "../types.js";
+import { findCallDefinition } from "./calls.js";
+import type { CallScope } from "./calls.js";
 import type { ParameterCollector } from "./collector.js";
 import {
   bootstrapAliases,
@@ -813,7 +815,7 @@ function collectCallExpression(node: SyntaxNode, state: AnalysisState, context: 
     }
   }
 
-  const helperDefinition = findCallDefinition(callInfo, context.functions, state);
+  const helperDefinition = findCallDefinition(callInfo, callScope(state, context.functions));
   if (helperDefinition !== undefined) {
     collectArgumentTypeHints(node, callInfo.arguments, helperDefinition, state);
   }
@@ -1031,7 +1033,7 @@ function collectHelperCallExpression(
     return;
   }
 
-  const helperDefinition = findCallDefinition(callInfo, context.functions, state);
+  const helperDefinition = findCallDefinition(callInfo, callScope(state, context.functions));
   if (helperDefinition === undefined) {
     return;
   }
@@ -1230,147 +1232,6 @@ function addParameter(
   );
 }
 
-function findCallDefinition(
-  callInfo: ParsedCall,
-  functions: ReadonlyMap<string, FunctionDefinition>,
-  state: AnalysisState,
-): FunctionDefinition | undefined {
-  // A method on a value we already track (json, params map), or on a local
-  // declared as a std or nlohmann type, is a library call, even if the codebase
-  // has an unrelated function with the same name.
-  if (
-    callInfo.baseNode !== undefined &&
-    (resolveExpressionNode(callInfo.baseNode, state.aliases, state.constants) !== undefined ||
-      isLibraryType(declaredType(state, callInfo.baseNode.text)))
-  ) {
-    return undefined;
-  }
-
-  const arity = callInfo.arguments.length;
-  const calleeName = (callInfo.methodName ?? callInfo.calleeName)
-    .replace(/<.*>/s, "")
-    .replace(/\s+/g, "")
-    .replace(/^::/, "");
-  const receiver =
-    callInfo.baseNode === undefined ? undefined : resolveReceiverClass(callInfo.baseNode, functions, state);
-  const receiverClass = receiver?.className;
-  const resolved =
-    calleeName.includes("::") ?
-      lookupFunction(calleeName, arity, functions)
-    : ((receiverClass === undefined ? undefined : (
-        lookupFunction(`${receiverClass}::${calleeName}`, arity, functions)
-      )) ??
-      lookupInCurrentClass(calleeName, arity, callInfo, functions, state) ??
-      lookupFunction(calleeName, arity, functions));
-
-  // A declared class's method can be inline in a header, so it isn't indexed. Don't fall back
-  // to another class's method of that name, as when api_key_t's to_json resolved to curation_t's.
-  const resolvedClass = resolved?.qualifiedName.split("::").at(-2);
-  if (receiver?.declared === true && resolvedClass !== undefined && resolvedClass !== receiverClass) {
-    return undefined;
-  }
-  return resolved?.qualifiedName === state.definition.qualifiedName ? undefined : resolved;
-}
-
-const classNameIndexes = new WeakMap<ReadonlyMap<string, FunctionDefinition>, ReadonlyMap<string, string>>();
-
-function normalizeClassName(name: string): string {
-  return name.replaceAll("_", "").toLowerCase();
-}
-
-function classNameIndex(functions: ReadonlyMap<string, FunctionDefinition>): ReadonlyMap<string, string> {
-  let index = classNameIndexes.get(functions);
-  if (index === undefined) {
-    const classNames = new Map<string, string>();
-    for (const definition of functions.values()) {
-      const scopeEnd = definition.qualifiedName.lastIndexOf("::");
-      const className = scopeEnd < 0 ? "" : definition.qualifiedName.slice(0, scopeEnd).split("::").at(-1);
-      if (className !== undefined && className.length > 0) {
-        classNames.set(normalizeClassName(className), className);
-      }
-    }
-    index = classNames;
-    classNameIndexes.set(functions, index);
-  }
-  return index;
-}
-
-/**
- * The class of a method call's receiver: `Foo::get_instance().bar()` is Foo, and so is
- * `bar()` on a variable declared as `Foo& manager`. A receiver with no declared class, such as
- * a class member or an `auto` variable, falls back to its name: `doc_analytics.bar()` is
- * DocAnalytics. `declared` is true when the class comes from a declaration or `get_instance()`,
- * not from the name.
- */
-function resolveReceiverClass(
-  baseNode: SyntaxNode,
-  functions: ReadonlyMap<string, FunctionDefinition>,
-  state: AnalysisState,
-): { readonly className: string; readonly declared: boolean } | undefined {
-  const receiver = unwrapExpressionNode(baseNode);
-  if (receiver.type === "call_expression") {
-    const callee = parseCallExpressionNode(receiver)?.calleeName ?? "";
-    const className =
-      callee.endsWith("::get_instance") ? callee.slice(0, -"::get_instance".length).split("::").at(-1) : undefined;
-    return className === undefined ? undefined : { className, declared: true };
-  }
-  if (receiver.type !== "identifier") {
-    return undefined;
-  }
-  const classNames = classNameIndex(functions);
-  const declaredClass = declaredClassName(declaredType(state, receiver.text));
-  const declared = declaredClass === undefined ? undefined : classNames.get(normalizeClassName(declaredClass));
-  const named = classNames.get(normalizeClassName(receiver.text));
-  return (
-    declared !== undefined ? { className: declared, declared: true }
-    : named !== undefined ? { className: named, declared: false }
-    : undefined
-  );
-}
-
-/** `const Foo&`, `ns::Foo*` and `std::shared_ptr<Foo>` name Foo; `auto` names nothing. */
-function declaredClassName(typeText: string | undefined): string | undefined {
-  const bare = typeText
-    ?.replace(/\bconst\b|[&*\s]/g, "")
-    .replace(/^(?:std::)?(?:shared_ptr|unique_ptr)<(.+)>$/, "$1")
-    .replace(/<.*>/s, "");
-  return bare === undefined || bare === "" || bare === "auto" ? undefined : bare.split("::").at(-1);
-}
-
-/**
- * Prefers an exact arity. A call may also pass fewer arguments than the definition
- * has parameters, because default values are often only in the header.
- */
-function lookupFunction(
-  name: string,
-  arity: number,
-  functions: ReadonlyMap<string, FunctionDefinition>,
-): FunctionDefinition | undefined {
-  const exact = functions.get(`${name}#${arity}`);
-  if (exact !== undefined) {
-    return exact;
-  }
-  const candidate = functions.get(name);
-  return candidate !== undefined && arity < candidate.parameters.length ? candidate : undefined;
-}
-
-/** An unqualified call inside `Foo::bar` means `Foo::baz` when that exists. */
-function lookupInCurrentClass(
-  calleeName: string,
-  arity: number,
-  callInfo: ParsedCall,
-  functions: ReadonlyMap<string, FunctionDefinition>,
-  state: AnalysisState,
-): FunctionDefinition | undefined {
-  if (callInfo.methodName !== undefined) {
-    return undefined;
-  }
-  const scopeEnd = state.definition.qualifiedName.lastIndexOf("::");
-  return scopeEnd < 0 ? undefined : (
-      lookupFunction(`${state.definition.qualifiedName.slice(0, scopeEnd)}::${calleeName}`, arity, functions)
-    );
-}
-
 function firstConcreteSegment(segments: readonly string[]): string | undefined {
   return segments.find((segment) => segment !== "[]" && segment.length > 0);
 }
@@ -1413,19 +1274,21 @@ function assignInScope(state: AnalysisState, name: string, apply: (scope: Analys
   }
 }
 
-function declaredType(state: AnalysisState, name: string): string | undefined {
-  for (let scope: AnalysisState | undefined = state; scope !== undefined; scope = scope.parent) {
-    const typeText = scope.declared.get(name);
-    if (typeText !== undefined) {
-      return typeText;
-    }
-  }
-  return undefined;
-}
-
-/** `std::set<std::string>`, `nlohmann::json`; not a smart pointer to a codebase class. */
-function isLibraryType(typeText: string | undefined): boolean {
-  return typeText !== undefined && /^(?:const\s+)?(?:std|nlohmann)::(?!shared_ptr|unique_ptr)/.test(typeText.trim());
+function callScope(state: AnalysisState, functions: ReadonlyMap<string, FunctionDefinition>): CallScope {
+  return {
+    functions,
+    callerName: state.definition.qualifiedName,
+    declaredType: (name) => {
+      for (let scope: AnalysisState | undefined = state; scope !== undefined; scope = scope.parent) {
+        const typeText = scope.declared.get(name);
+        if (typeText !== undefined) {
+          return typeText;
+        }
+      }
+      return undefined;
+    },
+    isTracked: (node) => resolveExpressionNode(node, state.aliases, state.constants) !== undefined,
+  };
 }
 
 function cloneState(state: AnalysisState, mayNotRun = false): AnalysisState {
