@@ -1312,6 +1312,21 @@ describe("local names and constants", () => {
     expect(body).not.toContain("wrong");
   });
 
+  test("a catch parameter hides a constant of the same name", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(`try { run(); } catch (const std::string& label) { body[label]; }`),
+      { constants: { label: "wrong" } },
+    );
+    expect(body).not.toContain("wrong");
+  });
+
+  test("a lambda init-capture hides a constant of the same name", async () => {
+    const { body } = await extractHandler(handlerWithBody(`auto f = [label = compute()]() { body[label]; }; f();`), {
+      constants: { label: "wrong" },
+    });
+    expect(body).not.toContain("wrong");
+  });
+
   test("a function parameter hides a constant of the same name", async () => {
     const { body } = await extractHandler(
       handlerWithBody(

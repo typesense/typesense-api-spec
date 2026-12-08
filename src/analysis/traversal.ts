@@ -282,10 +282,15 @@ function analyzeStatement(
 
   if (statement.type === "try_statement") {
     statement.namedChildren.forEach((child) => {
-      const isCatch = child.type === "catch_clause";
-      const block = isCatch ? childForField(child, "body") : child;
+      if (child.type !== "catch_clause") {
+        analyzeStatement(child, state, context, visited, depth);
+        return;
+      }
+      const block = childForField(child, "body");
       if (block !== undefined) {
-        analyzeStatement(block, isCatch ? cloneState(state, true) : state, context, visited, depth);
+        const catchState = cloneState(state, true);
+        declareUntyped(catchState, parameterListNames(childForField(child, "parameters")));
+        analyzeStatement(block, catchState, context, visited, depth);
       }
     });
     return;
@@ -1121,24 +1126,41 @@ function analyzeLambda(
   }
 
   const scopedState = cloneState(state, true);
-  lambdaParameterNames(lambda).forEach((name) => {
-    if (name === undefined) return;
-    scopedState.declared.set(name, "");
-    scopedState.aliases.delete(name);
-    scopedState.constants.delete(name);
-    scopedState.valueTypes.delete(name);
-  });
+  declareUntyped(scopedState, [...lambdaParameterNames(lambda), ...lambdaInitCaptureNames(lambda)]);
   boundAliases.forEach((target, name) => scopedState.aliases.set(name, target));
   boundStrings.forEach((value, name) => scopedState.constants.set(name, value));
   analyzeBlock(body, scopedState, context, visited, depth);
 }
 
+/** A lambda or catch parameter hides whatever the enclosing scopes knew about its name. */
+function declareUntyped(scope: AnalysisState, names: readonly (string | undefined)[]): void {
+  names.forEach((name) => {
+    if (name === undefined) return;
+    scope.declared.set(name, "");
+    scope.aliases.delete(name);
+    scope.constants.delete(name);
+    scope.valueTypes.delete(name);
+  });
+}
+
 /** Parameter names in order; undefined marks an unnamed parameter. */
 function lambdaParameterNames(lambda: SyntaxNode): readonly (string | undefined)[] {
-  const parameters = childForField(lambda, "declarator")
-    ?.namedChildren.find((child) => child.type === "parameter_list")
-    ?.namedChildren.filter((child) => child.type.endsWith("parameter_declaration"));
+  return parameterListNames(
+    childForField(lambda, "declarator")?.namedChildren.find((child) => child.type === "parameter_list"),
+  );
+}
+
+function parameterListNames(parameterList: SyntaxNode | undefined): readonly (string | undefined)[] {
+  const parameters = parameterList?.namedChildren.filter((child) => child.type.endsWith("parameter_declaration"));
   return (parameters ?? []).map((parameter) => extractDeclaratorName(childForField(parameter, "declarator")));
+}
+
+/** `[key = compute()]` declares `key` inside the lambda. */
+function lambdaInitCaptureNames(lambda: SyntaxNode): readonly string[] {
+  const captures = lambda.namedChildren.find((child) => child.type === "lambda_capture_specifier");
+  return (captures?.namedChildren ?? [])
+    .filter((capture) => capture.type === "lambda_capture_initializer")
+    .flatMap((capture) => (capture.namedChildren[0]?.type === "identifier" ? [capture.namedChildren[0].text] : []));
 }
 
 function isConstDeclaration(declaration: SyntaxNode): boolean {
