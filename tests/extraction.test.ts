@@ -1279,6 +1279,32 @@ describe("local names and constants", () => {
     expect(body).not.toContain("");
   });
 
+  test("a local that's appended to or reassigned no longer names a key", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `std::string KEY = "search_"; KEY += suffix; body[KEY]; auto PART = "a"; PART = compute(); body[PART];`,
+      ),
+    );
+    expect(body).toEqual([]);
+  });
+
+  test("reassigning a local inside a branch reaches the scope that declared it", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(`std::string KEY = "a"; if (flag) { KEY = compute(); } body[KEY];`),
+    );
+    expect(body).toEqual([]);
+  });
+
+  test("a helper's string parameter that's appended to no longer names a key", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `read_key(body, "first");`,
+        `void read_key(nlohmann::json& j, std::string label) { label += suffix; j[label]; }`,
+      ),
+    );
+    expect(body).toEqual([]);
+  });
+
   test("a loop variable hides a constant of the same name", async () => {
     const { body } = await extractHandler(handlerWithBody(`for (auto& label : names) { body[label]; }`), {
       constants: { label: "wrong" },

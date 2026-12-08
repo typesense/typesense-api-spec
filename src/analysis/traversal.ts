@@ -642,6 +642,8 @@ function collectAssignmentExpression(node: SyntaxNode, state: AnalysisState): vo
   const inferredType = resolveValueTypeNode(rightNode, state);
   const aliasName = leftNode === undefined ? undefined : extractIdentifierName(leftNode);
   if (aliasName !== undefined) {
+    // `KEY += suffix` or `KEY = compute()`: KEY no longer holds the string it was declared with.
+    assignInScope(state, aliasName, (scope) => scope.constants.delete(aliasName));
     // `it = req->params.find("y")` moves the iterator to y; any other value leaves no parameter behind it.
     const lookup = resolveParamLookup(rightNode, state);
     const resolved = lookup ?? resolveExpressionNode(rightNode, state.aliases, state.constants);
