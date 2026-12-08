@@ -1065,6 +1065,43 @@ describe("constants", () => {
     expect(query).toEqual(["limit"]);
   });
 
+  test("a key joined with + from constants and literals gets its full name", async () => {
+    const { body } = await extractHandler(handlerWithBody(`body[SEARCH_LABEL + "_" + MIN];`), {
+      constants: { SEARCH_LABEL: "search", MIN: "min" },
+    });
+    expect(body).toEqual(["search_min"]);
+  });
+
+  test("a key joined from a class constant, a local and a helper's string parameter gets its full name", async () => {
+    // As in `AppMetrics::get`, which builds `/stats.json` keys.
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `AppMetrics::get_instance().get(body, "latency_ms");`,
+        `void AppMetrics::get(nlohmann::json& result, const std::string& latency_key) {
+           auto MIN = "min_";
+           auto SEARCH_LATENCY_MIN_KEY = SEARCH_LABEL + "_" + MIN + latency_key;
+           result[SEARCH_LATENCY_MIN_KEY];
+         }`,
+      ),
+      { constants: { "AppMetrics::SEARCH_LABEL": "search" } },
+    );
+    expect(body).toEqual(["search_min_latency_ms"]);
+  });
+
+  test("resolves a key built with std::string(CONSTANT)", async () => {
+    const { body } = await extractHandler(handlerWithBody(`body[std::string(SOME_KEY)];`), {
+      constants: { SOME_KEY: "resolved_key" },
+    });
+    expect(body).toEqual(["resolved_key"]);
+  });
+
+  test("a joined key with an unknown part names no field", async () => {
+    const { body } = await extractHandler(handlerWithBody(`body[SOME_KEY + compute()];`), {
+      constants: { SOME_KEY: "resolved_key" },
+    });
+    expect(body).toEqual([]);
+  });
+
   test("resolves a plain constant identifier", async () => {
     const { body } = await extractHandler(handlerWithBody(`body[SOME_KEY];`), {
       constants: { SOME_KEY: "resolved_key" },

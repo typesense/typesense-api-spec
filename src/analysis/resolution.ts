@@ -260,6 +260,23 @@ export function resolveStringTokenNode(node: SyntaxNode, constants: ReadonlyMap<
     return constants.get(normalizedNode.text);
   }
 
+  // `SEARCH_LABEL + "_" + MIN` names a key only when every part resolves.
+  if (normalizedNode.type === "binary_expression" && childForField(normalizedNode, "operator")?.text === "+") {
+    const left = childForField(normalizedNode, "left");
+    const right = childForField(normalizedNode, "right");
+    const leftValue = left === undefined ? undefined : resolveStringTokenNode(left, constants);
+    const rightValue = right === undefined ? undefined : resolveStringTokenNode(right, constants);
+    return leftValue === undefined || rightValue === undefined ? undefined : leftValue + rightValue;
+  }
+
+  if (normalizedNode.type === "call_expression") {
+    const call = parseCallExpressionNode(normalizedNode);
+    const onlyArgument = call?.arguments.length === 1 ? call.arguments[0] : undefined;
+    return call?.calleeName === "std::string" && onlyArgument !== undefined ?
+        resolveStringTokenNode(onlyArgument, constants)
+      : undefined;
+  }
+
   return undefined;
 }
 
