@@ -431,6 +431,51 @@ describe("helper calls", () => {
     expect(body).toEqual([]);
   });
 
+  test("picks the method from the T of an Option<T> receiver's get()", async () => {
+    // As in `Option<api_key_t> key_op = ...; key_op.get().to_json()`.
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `Option<Second> op = make(); op.get().add(body);`,
+        `void First::add(nlohmann::json& j) { j["wrong"]; }
+         void Second::add(nlohmann::json& j) { j["right"]; }`,
+      ),
+    );
+    expect(body).toEqual(["right"]);
+  });
+
+  test("doesn't borrow another class's method for an Option<T> whose T has none", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `Option<Second> op = make(); op.get().add(body);`,
+        `void First::add(nlohmann::json& j) { j["wrong"]; }`,
+      ),
+    );
+    expect(body).toEqual([]);
+  });
+
+  test("picks the method from the T of an Option<T> parameter's get()", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `forward(make(), body);`,
+        `void First::add(nlohmann::json& j) { j["wrong"]; }
+         void Second::add(nlohmann::json& j) { j["right"]; }
+         void forward(const Option<Second>& op, nlohmann::json& j) { op.get().add(j); }`,
+      ),
+    );
+    expect(body).toEqual(["right"]);
+  });
+
+  test("an Option<T> hidden by a catch parameter of the same name isn't used", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `Option<Second> op = make(); try { run(); } catch (Option<First>& op) { op.get().add(body); }`,
+        `void First::add(nlohmann::json& j) { j["first"]; }
+         void Second::add(nlohmann::json& j) { j["second"]; }`,
+      ),
+    );
+    expect(body).not.toContain("second");
+  });
+
   test("still borrows a method for a class guessed from the receiver's name", async () => {
     // `collection` names Collection, but the variable holds a Thing.
     const { body } = await extractHandler(

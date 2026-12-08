@@ -80,10 +80,10 @@ function classNameIndex(functions: ReadonlyMap<string, FunctionDefinition>): Rea
 
 /**
  * The class of a method call's receiver: `Foo::get_instance().bar()` is Foo, and so is
- * `bar()` on a variable declared as `Foo& manager`. A receiver with no declared class, such as
- * a class member or an `auto` variable, falls back to its name: `doc_analytics.bar()` is
- * DocAnalytics. `declared` is true when the class comes from a declaration or `get_instance()`,
- * not from the name.
+ * `bar()` on a variable declared as `Foo& manager`, and `op.get().bar()` on one declared as
+ * `Option<Foo> op`. A receiver with no declared class, such as a class member or an `auto`
+ * variable, falls back to its name: `doc_analytics.bar()` is DocAnalytics. `declared` is true
+ * when the class comes from a declaration or `get_instance()`, not from the name.
  */
 function resolveReceiverClass(
   baseNode: SyntaxNode,
@@ -92,9 +92,14 @@ function resolveReceiverClass(
 ): { readonly className: string; readonly declared: boolean } | undefined {
   const receiver = unwrapExpressionNode(baseNode);
   if (receiver.type === "call_expression") {
-    const callee = parseCallExpressionNode(receiver)?.calleeName ?? "";
+    const call = parseCallExpressionNode(receiver);
+    if (call === undefined) {
+      return undefined;
+    }
     const className =
-      callee.endsWith("::get_instance") ? callee.slice(0, -"::get_instance".length).split("::").at(-1) : undefined;
+      call.calleeName.endsWith("::get_instance") ?
+        call.calleeName.slice(0, -"::get_instance".length).split("::").at(-1)
+      : optionValueClass(call, declaredType);
     return className === undefined ? undefined : { className, declared: true };
   }
   if (receiver.type !== "identifier") {
@@ -109,6 +114,18 @@ function resolveReceiverClass(
     : named !== undefined ? { className: named, declared: false }
     : undefined
   );
+}
+
+/**
+ * The class `op.get()` returns when `op` is declared `Option<Foo>`. It is Foo even when Foo has
+ * no indexed methods, as with `api_key_t`, whose `to_json` is inline in a header.
+ */
+function optionValueClass(call: ParsedCall, declaredType: CallScope["declaredType"]): string | undefined {
+  if (call.methodName !== "get" || call.arguments.length > 0 || call.baseNode?.type !== "identifier") {
+    return undefined;
+  }
+  const valueType = /^(?:const\s+)?Option<(.+)>[\s&*]*$/s.exec(declaredType(call.baseNode.text)?.trim() ?? "")?.[1];
+  return declaredClassName(valueType);
 }
 
 /** `const Foo&`, `ns::Foo*` and `std::shared_ptr<Foo>` name Foo; `auto` names nothing. */
