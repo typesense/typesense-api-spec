@@ -1,5 +1,5 @@
 import type { SyntaxNode } from "tree-sitter";
-import { childForField, extractDeclaratorName, parseCpp } from "./cpp-ast.js";
+import { childForField, extractDeclaratorName, parameterDeclarations, parseCpp } from "./cpp-ast.js";
 import { readTextFile } from "./fs.js";
 import { normalizeNewlines, removeUnbalancedConditionals } from "./text.js";
 import { listSourceFiles, resolveRawGithubUrl, resolveSourcePath } from "./source.js";
@@ -149,35 +149,22 @@ function qualifiedFunctionName(nameNode: SyntaxNode | undefined, functionName: s
 }
 
 function parseParametersFromDeclarator(declaratorNode: SyntaxNode): readonly FunctionParameter[] {
-  const parameterListNode = childForField(declaratorNode, "parameters");
-  if (parameterListNode === undefined) {
-    return [];
-  }
-
   // Keep unnamed and defaulted parameters so parameters[i] lines up with the
   // i-th call argument.
-  return parameterListNode.namedChildren
-    .filter((parameterNode) => parameterDeclarationTypes.has(parameterNode.type))
-    .map((parameterNode) => {
-      const nestedDeclarator = childForField(parameterNode, "declarator");
-      const defaultValue = childForField(parameterNode, "default_value");
-      const typeEnd = nestedDeclarator?.startIndex ?? defaultValue?.startIndex ?? parameterNode.endIndex;
-      const typeText = parameterNode.text
-        .slice(0, typeEnd - parameterNode.startIndex)
-        .replace(/=\s*$/, "")
-        .trim();
-      return {
-        name: extractDeclaratorName(nestedDeclarator) ?? "",
-        typeText,
-        hasDefault: defaultValue !== undefined,
-      };
-    });
+  return parameterDeclarations(declaratorNode).map((parameterNode) => {
+    const nestedDeclarator = childForField(parameterNode, "declarator");
+    const defaultValue = childForField(parameterNode, "default_value");
+    const typeEnd = nestedDeclarator?.startIndex ?? defaultValue?.startIndex ?? parameterNode.endIndex;
+    const typeText = parameterNode.text
+      .slice(0, typeEnd - parameterNode.startIndex)
+      .replace(/=\s*$/, "")
+      .trim();
+    return {
+      name: extractDeclaratorName(nestedDeclarator) ?? "",
+      typeText,
+      hasDefault: defaultValue !== undefined,
+    };
+  });
 }
 
 const classScopeTypes: ReadonlySet<string> = new Set(["class_specifier", "struct_specifier"]);
-
-const parameterDeclarationTypes: ReadonlySet<string> = new Set([
-  "parameter_declaration",
-  "optional_parameter_declaration",
-  "variadic_parameter_declaration",
-]);

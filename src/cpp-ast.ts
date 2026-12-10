@@ -41,6 +41,21 @@ export function childForField(node: SyntaxNode, fieldName: string): SyntaxNode |
   return node.childForFieldName(fieldName) ?? undefined;
 }
 
+const parameterDeclarationTypes: ReadonlySet<string> = new Set([
+  "parameter_declaration",
+  "optional_parameter_declaration",
+  "variadic_parameter_declaration",
+]);
+
+/**
+ * The parameters of a function or lambda declarator, or of a catch clause, in order, unnamed
+ * ones included.
+ */
+export function parameterDeclarations(owner: SyntaxNode | undefined): readonly SyntaxNode[] {
+  const parameterList = owner === undefined ? undefined : childForField(owner, "parameters");
+  return parameterList?.namedChildren.filter((child) => parameterDeclarationTypes.has(child.type)) ?? [];
+}
+
 export function extractStringLiteral(value: string): string | undefined {
   const trimmedValue = value.trim();
   if (trimmedValue.startsWith('"') && trimmedValue.endsWith('"')) {

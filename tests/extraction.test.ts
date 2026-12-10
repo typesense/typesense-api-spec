@@ -465,15 +465,64 @@ describe("helper calls", () => {
     expect(body).toEqual(["right"]);
   });
 
+  test("picks the method from the T of an Option<T> lambda parameter's get()", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `auto f = [&](const Option<Second>& op) { op.get().add(body); }; f(make());`,
+        `void First::add(nlohmann::json& j) { j["wrong"]; }
+         void Second::add(nlohmann::json& j) { j["right"]; }`,
+      ),
+    );
+    expect(body).toEqual(["right"]);
+  });
+
+  test("picks the method from the T of an Option<T> loop variable's get()", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `for (const Option<Second>& op : ops) { op.get().add(body); }`,
+        `void First::add(nlohmann::json& j) { j["wrong"]; }
+         void Second::add(nlohmann::json& j) { j["right"]; }`,
+      ),
+    );
+    expect(body).toEqual(["right"]);
+  });
+
+  test("an init-capture has the type of the variable it copies", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `Option<Second> op = make(); auto f = [op = op]() { op.get().add(body); }; f();`,
+        `void First::add(nlohmann::json& j) { j["wrong"]; }
+         void Second::add(nlohmann::json& j) { j["right"]; }`,
+      ),
+    );
+    expect(body).toEqual(["right"]);
+  });
+
+  test("a local declared auto from another variable has that variable's type", async () => {
+    const adds = `void First::add(nlohmann::json& j) { j["wrong"]; }
+                  void Second::add(nlohmann::json& j) { j["right"]; }`;
+    for (const copy of [`auto copy = op;`, `auto copy{op};`, `auto f = [copy = std::move(op)]() {}; auto copy = op;`]) {
+      const { body } = await extractHandler(
+        handlerWithBody(`Option<Second> op = make(); ${copy} copy.get().add(body);`, adds),
+      );
+      expect(body).toEqual(["right"]);
+    }
+    const moved = await extractHandler(
+      handlerWithBody(`Option<Second> op = make(); auto f = [o = std::move(op)]() { o.get().add(body); }; f();`, adds),
+    );
+    expect(moved.body).toEqual(["right"]);
+  });
+
   test("an Option<T> hidden by a catch parameter of the same name isn't used", async () => {
+    // Second::add comes first, so a catch parameter without its type would pick it.
     const { body } = await extractHandler(
       handlerWithBody(
         `Option<Second> op = make(); try { run(); } catch (Option<First>& op) { op.get().add(body); }`,
-        `void First::add(nlohmann::json& j) { j["first"]; }
-         void Second::add(nlohmann::json& j) { j["second"]; }`,
+        `void Second::add(nlohmann::json& j) { j["second"]; }
+         void First::add(nlohmann::json& j) { j["first"]; }`,
       ),
     );
-    expect(body).not.toContain("second");
+    expect(body).toEqual(["first"]);
   });
 
   test("still borrows a method for a class guessed from the receiver's name", async () => {
@@ -1356,6 +1405,11 @@ describe("local names and constants", () => {
     expect(body).toContain("from_local");
   });
 
+  test("a const local declared in an if's initializer resolves to its string literal", async () => {
+    const { body } = await extractHandler(handlerWithBody(`if (const std::string key = "a"; flag) { body[key]; }`));
+    expect(body).toEqual(["a"]);
+  });
+
   test("a non-const local does not resolve to its initial string", async () => {
     const { body } = await extractHandler(handlerWithBody(`std::string key = ""; key = compute(); body[key];`));
     expect(body).not.toContain("");
@@ -1368,6 +1422,46 @@ describe("local names and constants", () => {
       ),
     );
     expect(body).toEqual([]);
+  });
+
+  test("an init-capture takes its initializer's string", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(`std::string KEY = "a"; auto f = [KEY = KEY]() { body[KEY]; }; f();`),
+    );
+    expect(body).toEqual(["a"]);
+  });
+
+  test("an init-capture takes its initializer's alias", async () => {
+    const copied = await extractHandler(handlerWithBody(`auto& j = body; auto f = [j = j]() { j["x"]; }; f();`));
+    expect(copied.body).toEqual(["x"]);
+    const sameName = await extractHandler(handlerWithBody(`auto f = [body = body]() { body["x"]; }; f();`));
+    expect(sameName.body).toEqual(["x"]);
+  });
+
+  test("an init-capture's initializer is read where the lambda is made", async () => {
+    const { body } = await extractHandler(handlerWithBody(`auto f = [j = body["inner"]]() { j["leaf"]; }; f();`));
+    expect(body).toEqual(["inner", "inner.leaf"]);
+  });
+
+  test("a structured binding declares every name it binds", async () => {
+    const assigned = await extractHandler(
+      handlerWithBody(`std::string KEY = "a"; { auto [v, KEY] = make(); KEY = compute(); } body[KEY];`),
+    );
+    expect(assigned.body).toEqual(["a"]);
+    const read = await extractHandler(handlerWithBody(`std::string KEY = "a"; { auto [v, KEY] = make(); body[KEY]; }`));
+    expect(read.body).toEqual([]);
+    // A binding inside a lambda in the initializer belongs to the lambda.
+    const inLambda = await extractHandler(
+      handlerWithBody(`std::string KEY = "a"; auto f = [&](int n) { auto [KEY, v] = g(); }; body[KEY];`),
+    );
+    expect(inLambda.body).toEqual(["a"]);
+  });
+
+  test("a range-for reads its range before its own variable hides an outer one", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(`nlohmann::json x = body; for (auto& x : x["items"]) { x["id"]; }`),
+    );
+    expect(body).toEqual(["items", "items[].id"]);
   });
 
   test("reassigning a local inside a branch reaches the scope that declared it", async () => {
