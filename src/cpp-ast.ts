@@ -87,3 +87,12 @@ export function extractDeclaratorName(node: SyntaxNode | undefined): string | un
 
   return undefined;
 }
+
+/** Each branch of an `#if`, `#ifdef`, `#elif` or `#else`. */
+export const preprocessorBranches: ReadonlySet<string> = new Set([
+  "preproc_if",
+  "preproc_ifdef",
+  "preproc_elif",
+  "preproc_elifdef",
+  "preproc_else",
+]);

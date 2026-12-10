@@ -525,6 +525,23 @@ describe("helper calls", () => {
     expect(body).toEqual(["first"]);
   });
 
+  test("a lambda called with arguments resolves names where it was made, and reads them where it runs", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `Option<Second> op = make(); auto f = [&](nlohmann::json& j) { op.get().add(j); }; { Option<First> op = other(); f(body); }`,
+        `void Second::add(nlohmann::json& j) { j["right"]; }
+         void First::add(nlohmann::json& j) { j["wrong"]; }`,
+      ),
+    );
+    expect(body).toEqual(["right"]);
+    const reference = await extractHandler(
+      handlerWithBody(
+        `nlohmann::json j; auto f = [&](const std::string& s) { j[s]; }; j = body["a"]; if (flag) { j = body["b"]; f("leaf"); }`,
+      ),
+    );
+    expect(reference.body).toEqual(["a", "b", "b.leaf"]);
+  });
+
   test("still borrows a method for a class guessed from the receiver's name", async () => {
     // `collection` names Collection, but the variable holds a Thing.
     const { body } = await extractHandler(
@@ -1424,6 +1441,32 @@ describe("local names and constants", () => {
     expect(body).toEqual([]);
   });
 
+  test("reassigning a local from a read of itself keeps the key it read", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(`std::string KEY = "a"; KEY = body[KEY].get<std::string>();`),
+    );
+    expect(body).toEqual(["a"]);
+  });
+
+  test("a compound assignment reads the key before the local forgets it", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(`std::string KEY = "a"; KEY += body[KEY].get<std::string>();`),
+    );
+    expect(body).toEqual(["a"]);
+  });
+
+  test("a chained assignment reads the key before either local forgets it", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(`std::string A = "a"; std::string B = "b"; A = B = body[A].get<std::string>();`),
+    );
+    expect(body).toEqual(["a"]);
+  });
+
+  test("reassigning a JSON alias from its own field reads the field from the old value", async () => {
+    const { body } = await extractHandler(handlerWithBody(`nlohmann::json x = body; x = x["a"]; x["b"];`));
+    expect(body).toEqual(["a", "a.b"]);
+  });
+
   test("an init-capture takes its initializer's string", async () => {
     const { body } = await extractHandler(
       handlerWithBody(`std::string KEY = "a"; auto f = [KEY = KEY]() { body[KEY]; }; f();`),
@@ -1441,6 +1484,145 @@ describe("local names and constants", () => {
   test("an init-capture's initializer is read where the lambda is made", async () => {
     const { body } = await extractHandler(handlerWithBody(`auto f = [j = body["inner"]]() { j["leaf"]; }; f();`));
     expect(body).toEqual(["inner", "inner.leaf"]);
+  });
+
+  test("assigning to a by-copy capture in a mutable lambda leaves the outer local alone", async () => {
+    const named = await extractHandler(
+      handlerWithBody(`std::string KEY = "a"; auto f = [KEY]() mutable { KEY += "x"; }; f(); body[KEY];`),
+    );
+    expect(named.body).toEqual(["a"]);
+    const byDefault = await extractHandler(
+      handlerWithBody(`std::string KEY = "a"; auto f = [=]() mutable { KEY = compute(); }; f(); body[KEY];`),
+    );
+    expect(byDefault.body).toEqual(["a"]);
+  });
+
+  test("an assignment inside a lambda doesn't make the enclosing scope forget its key", async () => {
+    // The lambda can run anywhere, more than once, or not at all.
+    const make = `std::string KEY = "a"; auto f = [&]() { KEY = compute(); };`;
+    for (const use of [`body[KEY]; f();`, `f(); body[KEY];`, `run_now(f); body[KEY];`]) {
+      const { body } = await extractHandler(handlerWithBody(`${make} ${use}`));
+      expect(body).toEqual(["a"]);
+    }
+    const inside = await extractHandler(
+      handlerWithBody(`std::string KEY = "a"; auto f = [&]() { KEY = compute(); body[KEY]; }; f();`),
+    );
+    expect(inside.body).toEqual([]);
+  });
+
+  test("a lambda is followed again when a string it captures differs", async () => {
+    const reread = await extractHandler(
+      handlerWithBody(
+        `std::string KEY = "a"; auto f = [&](nlohmann::json& j) { j[KEY]; }; if (flag) { KEY = compute(); f(body); } f(body);`,
+      ),
+    );
+    expect(reread.body).toEqual(["a"]);
+    const helper = await extractHandler(
+      handlerWithBody(
+        `read(body, "a"); read(body, "b");`,
+        `void read(nlohmann::json& j, const std::string& prefix) { auto f = [&](nlohmann::json& x) { x[prefix]; }; f(j); }`,
+      ),
+    );
+    expect(helper.body).toEqual(["a", "b"]);
+  });
+
+  test("a name declared after a lambda doesn't hide the one the lambda saw", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `const std::string KEY = "a"; { auto f = [&](nlohmann::json& j) { j[KEY]; }; const std::string KEY = "b"; f(body); }`,
+      ),
+    );
+    expect(body).toEqual(["a"]);
+    const current = await extractHandler(
+      handlerWithBody(
+        `nlohmann::json j = body["x"]; { auto f = [&](const std::string& s) { j[s]; }; j = body["y"]; nlohmann::json j = other(); f("leaf"); }`,
+      ),
+    );
+    expect(current.body).toEqual(["x", "y", "y.leaf"]);
+  });
+
+  test("a lambda called with arguments sees its copies as they were when it was made", async () => {
+    const copiedKey = await extractHandler(
+      handlerWithBody(
+        `std::string KEY = "a"; auto f = [KEY](nlohmann::json& j) { j[KEY]; }; KEY = compute(); f(body);`,
+      ),
+    );
+    expect(copiedKey.body).toEqual(["a"]);
+    const copiedAlias = await extractHandler(
+      handlerWithBody(
+        `nlohmann::json j = body["a"]; auto f = [k = j](const std::string& s) { k["leaf"]; }; j = body["b"]; f("s");`,
+      ),
+    );
+    expect(copiedAlias.body).toEqual(["a", "a.leaf", "b"]);
+  });
+
+  test("an assignment in one branch doesn't reach the branches that run instead of it", async () => {
+    const key = `std::string KEY = "a";`;
+    for (const branches of [
+      `if (flag) { KEY = compute(); } else { body[KEY]; }`,
+      `if (flag) { KEY = compute(); } else if (body[KEY].is_string()) { run(); }`,
+      `switch (n) { case 1: KEY = compute(); break; case 2: body[KEY]; break; }`,
+      `try { KEY = compute(); run(); } catch (const std::exception& e) { body[KEY]; }`,
+      `flag ? (KEY = compute()) : body[KEY].get<std::string>();`,
+    ]) {
+      const { body } = await extractHandler(handlerWithBody(`${key} ${branches}`));
+      expect(body).toEqual(["a"]);
+    }
+  });
+
+  test("an assignment that may not run leaves the enclosing scope's key", async () => {
+    for (const statements of [
+      `if (flag) { KEY = compute(); } body[KEY];`,
+      `if (flag) { KEY = compute(); return false; } body[KEY];`,
+      `while (flag) { KEY = compute(); } body[KEY];`,
+      `try { KEY = compute(); run(); } catch (...) { } body[KEY];`,
+      `try { run(); } catch (...) { KEY = compute(); } body[KEY];`,
+      `do { if (flag) break; KEY = compute(); } while (false); body[KEY];`,
+      `if (flag && !(KEY = compute()).empty()) { run(); } body[KEY];`,
+      `if (flag) goto skip; KEY = compute(); skip: body[KEY];`,
+      `label: if (flag) { KEY = compute(); } body[KEY];`,
+      `[[likely]] if (flag) { KEY = compute(); } body[KEY];`,
+      `\n#ifdef FOO\nKEY = compute();\n#else\nbody[KEY];\n#endif\nbody[KEY];`,
+      `\n#ifdef FOO\nif (flag) { KEY = compute(); } else { body[KEY]; }\n#endif\n`,
+      `{\n#ifdef FOO\nstd::string KEY = "b";\n#endif\nKEY = compute(); } body[KEY];`,
+      `do { if (flag) break; } while ((KEY = compute()).empty()); body[KEY];`,
+      `if (flag and !(KEY = compute()).empty()) { run(); } body[KEY];`,
+      `auto n = sizeof(KEY = compute()); body[KEY];`,
+      `run(KEY = compute(), body[KEY]);`,
+      `switch (n) { [[likely]] case 1: KEY = compute(); break; case 2: body[KEY]; break; }`,
+      `switch (n) { case 1: KEY = compute(); break; [[unlikely]] case 2: body[KEY]; break; }`,
+      `switch (n) { case 1: KEY = compute(); break; next: case 2: body[KEY]; break; }`,
+      `switch (n) { case 0: { KEY = compute(); case 1: body[KEY]; } }`,
+      `switch (n) { KEY = compute(); case 1: body[KEY]; }`,
+      `switch (n) { case 1: using std::string; KEY = compute(); break; case 2: body[KEY]; break; }`,
+      `switch (n) { case 1: run();\n#ifdef FOO\nrun();\n#endif\nKEY = compute(); break; case 2: body[KEY]; }`,
+      `{\n#ifdef FOO\nkept: std::string KEY = "b";\n#endif\nKEY = compute(); } body[KEY];`,
+    ]) {
+      const { body } = await extractHandler(handlerWithBody(`std::string KEY = "a"; ${statements}`));
+      expect(body).toEqual(["a"]);
+    }
+    // A declaration in an #ifdef may hide the outer variable, but an assignment after it may also be
+    // to the outer one, which then reads the body.
+    const hidden = await extractHandler(
+      handlerWithBody(
+        `nlohmann::json doc; if (flag) {\n#ifdef FOO\nnlohmann::json doc;\n{ nlohmann::json other; }\n#endif\ndoc = body; } doc["a"];`,
+      ),
+    );
+    expect(hidden.body).toEqual(["a"]);
+  });
+
+  test("a for loop's update runs after its body", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(`for (std::string KEY = "a"; flag; KEY = compute()) { body[KEY]; }`),
+    );
+    expect(body).toEqual(["a"]);
+  });
+
+  test("assigning a qualified name leaves a local with its last name alone", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(`const std::string KEY = "a"; Config::KEY = compute(); body[KEY];`),
+    );
+    expect(body).toEqual(["a"]);
   });
 
   test("a structured binding declares every name it binds", async () => {
@@ -1462,13 +1644,6 @@ describe("local names and constants", () => {
       handlerWithBody(`nlohmann::json x = body; for (auto& x : x["items"]) { x["id"]; }`),
     );
     expect(body).toEqual(["items", "items[].id"]);
-  });
-
-  test("reassigning a local inside a branch reaches the scope that declared it", async () => {
-    const { body } = await extractHandler(
-      handlerWithBody(`std::string KEY = "a"; if (flag) { KEY = compute(); } body[KEY];`),
-    );
-    expect(body).toEqual([]);
   });
 
   test("a helper's string parameter that's appended to no longer names a key", async () => {
