@@ -5,7 +5,7 @@ import { ProgressReporter } from "./progress.js";
 import { discoverRoutes } from "./routes.js";
 import { extractRouteData } from "./analysis.js";
 import { buildSpec, isRouteExcluded } from "./spec.js";
-import { indexFunctions } from "./symbols.js";
+import { indexSource } from "./symbols.js";
 import { pinSourceCommit, resolveRawGithubUrl, resolveSourcePath, resolveSourceRef } from "./source.js";
 import type { ApiSpec, CliOptions } from "./types.js";
 
@@ -25,7 +25,7 @@ export async function runExtraction(cliOptions: CliOptions): Promise<ApiSpec> {
   const routesStep = progress.startStep("discovering routes");
   const constantsStep = progress.startStep("loading constants");
   const symbolsStep = progress.startStep("indexing functions");
-  const [routes, constants, functions] = await Promise.all([
+  const [routes, constants, sourceIndex] = await Promise.all([
     discoverRoutes(resolveRawGithubUrl(config.sourceBranch, resolveSourcePath(config.rootDir, config.routeFile))).then(
       (result) => {
         routesStep.done(`${result.length} routes`);
@@ -36,8 +36,8 @@ export async function runExtraction(cliOptions: CliOptions): Promise<ApiSpec> {
       constantsStep.done(`${result.size} constants`);
       return result;
     }),
-    indexFunctions(config.rootDir, config.includeHelpers, config.sourceBranch).then((result) => {
-      symbolsStep.done(`${result.size} functions`);
+    indexSource(config.rootDir, config.includeHelpers, config.sourceBranch).then((result) => {
+      symbolsStep.done(`${result.functions.size} functions`);
       return result;
     }),
   ]);
@@ -45,7 +45,7 @@ export async function runExtraction(cliOptions: CliOptions): Promise<ApiSpec> {
   const extractStep = progress.startStep("extracting route parameters");
   const routeExtractions = routes
     .filter((route) => !isRouteExcluded(config, route.method, route.pathTemplate))
-    .map((route) => extractRouteData(route, functions, constants, config.maxCallDepth, config.debug));
+    .map((route) => extractRouteData(route, sourceIndex, constants, config.maxCallDepth, config.debug));
   extractStep.done(`${routeExtractions.length} route scans`);
 
   const specStep = progress.startStep("building output");

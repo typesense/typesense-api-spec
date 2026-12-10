@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { indexFunctions } from "../src/symbols.js";
+import { indexSource } from "../src/symbols.js";
 import { inMemoryRepo, nextBranch, stubGithub } from "./helpers/fake-github.js";
 
 let restore = (): void => undefined;
@@ -11,10 +11,10 @@ const index = async (
   helpers: readonly string[] = [],
 ) => {
   restore = stubGithub(inMemoryRepo({ "src/core_api.cpp": cpp, ...extraFiles }));
-  return indexFunctions("", helpers, nextBranch());
+  return (await indexSource("", helpers, nextBranch())).functions;
 };
 
-describe("indexFunctions", () => {
+describe("indexSource", () => {
   test("registers the name and every accepted arity", async () => {
     const functions = await index("void f(int a, int b = 1, int c = 2) {}");
     expect(functions.has("f")).toBe(true);
@@ -109,6 +109,50 @@ describe("indexFunctions", () => {
   test("includes configured helper files", async () => {
     const functions = await index("", { "src/extra.cpp": "void from_extra() {}" }, ["src/extra.cpp"]);
     expect(functions.has("from_extra")).toBe(true);
+  });
+
+  test("records the base classes of each class defined outside a function", async () => {
+    restore = stubGithub(
+      inMemoryRepo({
+        "src/core_api.cpp": `struct Derived : public Base, private ns::Other<int> {};
+          class Plain {};
+          class Forward;
+          namespace a::b { struct Outer { struct Inner : Base {}; }; }
+          typedef ns::Other<int> OtherInt; struct ViaAlias : OtherInt {};
+          template <typename T> struct Wrap : T {};
+          void f() { struct Local : Base {}; }`,
+      }),
+    );
+    const { classBases } = await indexSource("", [], nextBranch());
+    expect([...classBases]).toEqual([
+      ["Derived", ["Base", "ns::Other"]],
+      ["Plain", []],
+      ["a::b::Outer", []],
+      ["a::b::Outer::Inner", ["Base"]],
+      ["ViaAlias", "unknown"],
+      ["Wrap", "unknown"],
+    ]);
+  });
+
+  test("records every name an alias outside a function declares", async () => {
+    restore = stubGithub(
+      inMemoryRepo({
+        "src/core_api.cpp": `using Op = First;
+          typedef Second Two, *TwoPtr;
+          template <typename T> using Vec = std::vector<T>;
+          using Twice = First;
+          using Twice = Second;
+          void f() { using Local = Third; }
+          namespace ns { using Inner = Third; }
+          struct Holder { using Op = Fourth; };
+          using ns::Imported;
+          using namespace ns;
+          typedef void (Collection::*Handler)(int);
+          namespace ts = typesense;`,
+      }),
+    );
+    const { typeAliasNames } = await indexSource("", [], nextBranch());
+    expect([...typeAliasNames]).toEqual(["Op", "Two", "TwoPtr", "Vec", "Twice", "Inner", "Handler", "ts"]);
   });
 
   test("records where each function was defined", async () => {

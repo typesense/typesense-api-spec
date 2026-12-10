@@ -465,6 +465,18 @@ describe("helper calls", () => {
     expect(body).toEqual(["right"]);
   });
 
+  test("picks the method from the T of an east-const Option<T> parameter's get()", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `forward(make(), body);`,
+        `void First::add(nlohmann::json& j) { j["wrong"]; }
+         void Second::add(nlohmann::json& j) { j["right"]; }
+         void forward(Option<Second> const& op, nlohmann::json& j) { op.get().add(j); }`,
+      ),
+    );
+    expect(body).toEqual(["right"]);
+  });
+
   test("picks the method from the T of an Option<T> lambda parameter's get()", async () => {
     const { body } = await extractHandler(
       handlerWithBody(
@@ -523,6 +535,194 @@ describe("helper calls", () => {
       ),
     );
     expect(body).toEqual(["first"]);
+  });
+
+  test("doesn't take a free function for a method on an Option<T>'s T", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(`Option<Second> op = make(); op.get().add(body);`, `void add(nlohmann::json& j) { j["wrong"]; }`),
+    );
+    expect(body).toEqual([]);
+  });
+
+  test("finds a method that T inherits from a base class defined in the indexed source", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `Option<Derived> op = make(); op.get().add(body);`,
+        `struct Derived : public Base {};
+         void First::add(nlohmann::json& j) { j["wrong"]; }
+         void Base::add(nlohmann::json& j) { j["right"]; }`,
+      ),
+    );
+    expect(body).toEqual(["right"]);
+  });
+
+  test("doesn't borrow a method for a declared class that has no indexed methods", async () => {
+    // Derived's own methods, and its base classes, are in a header the extractor doesn't read.
+    const { body } = await extractHandler(
+      handlerWithBody(`Derived& d = make(); d.add(body);`, `void First::add(nlohmann::json& j) { j["wrong"]; }`),
+    );
+    expect(body).toEqual([]);
+    // A template parameter or a type alias names no particular class, and a class with a base named
+    // through one could have any base, so the call falls back to the method's name.
+    for (const [call, helpers] of [
+      [
+        `forward(thing, body);`,
+        `template <typename T> void forward(T& payload, nlohmann::json& j) { payload.add(j); }`,
+      ],
+      [
+        `Box<Thing> box; box.go(thing, body);`,
+        `template <typename T> struct Box { void go(T& p, nlohmann::json& j) { p.add(j); } };`,
+      ],
+      [`auto f = [&]<typename T>(T& p, nlohmann::json& j) { p.add(j); }; f(thing, body);`, ``],
+      [
+        `forward(thing, body);`,
+        `template <typename T> concept C = true;
+         template <C T> void forward(T& payload, nlohmann::json& j) { payload.add(j); }`,
+      ],
+      // Inside the template, T is the parameter, not an alias elsewhere.
+      [
+        `forward(thing, body);`,
+        `struct S { using T = Second; }; using T = Second;
+         template <typename T> void forward(T& payload, nlohmann::json& j) { payload.add(j); }`,
+      ],
+      [`auto f = [&]<typename T>(T& p, nlohmann::json& j) { T copy = p; copy.add(j); }; f(thing, body);`, ``],
+      [`auto f = [&]<typename T>(Option<T>& p, nlohmann::json& j) { p.get().add(j); }; f(thing, body);`, ``],
+      [`using Op = Second; Op x = make(); x.add(body);`, ``],
+      [`h(thing, body);`, `typedef Second Op; void h(Op& x, nlohmann::json& j) { x.add(j); }`],
+      [`Option<Op> op = make(); op.get().add(body);`, `namespace a { using Op = Second; }`],
+      [`a::Op x = make(); x.add(body);`, `namespace a { using Op = Second; }`],
+      [`using namespace a; Op x = make(); x.add(body);`, `namespace a { using Op = Second; }`],
+      [`\n#ifdef FOO\nusing Op = Second;\n#endif\nOp x = make(); x.add(body);`, ``],
+      [`using B = Second; struct L : B {}; L l = make(); l.add(body);`, ``],
+      [`G<Second> g = make(); g.add(body);`, `template <class B> struct G : B {};`],
+      [
+        `Box<Second> b = make(); b.run(body);`,
+        `template <typename T> struct Box { using value_type = T; void run(nlohmann::json& j) { value_type v = make(); v.add(j); } };`,
+      ],
+      [
+        `Derived d = make(); d.run(body);`,
+        `struct Holder { using Op = Second; }; struct Derived : Holder { void run(nlohmann::json& j) { Op o = make(); o.add(j); } };`,
+      ],
+    ] as const) {
+      const template = await extractHandler(
+        handlerWithBody(call, `void First::add(nlohmann::json& j) { j["by_name"]; } ${helpers}`),
+      );
+      expect(template.body).toEqual(["by_name"]);
+    }
+    // A name that isn't an alias, or a spelling that goes through one, is what it says.
+    for (const [statements, helpers, expected] of [
+      [`Collection& c = make(); c.add(body);`, `typedef void (Collection::*Handler)(int);`, "coll"],
+      [`Collection& c = make(); c.add(body);`, `struct D : Collection { using Collection::Collection; };`, "coll"],
+      [`std::shared_ptr<Collection> c = make(); c->add(body);`, `using std::shared_ptr;`, "coll"],
+      [
+        `a::Foo& f = make(); f.add(body);`,
+        `namespace a { inline namespace v1 { struct Foo {}; } } void a::v1::Foo::add(nlohmann::json& j) { j["foo"]; }`,
+        "foo",
+      ],
+      [`switch (n) { Collection* c; case 1: c = make(); c->add(body); }`, ``, "coll"],
+      [`switch (n) { case 1: Collection* c; case 2: c = make(); c->add(body); }`, ``, "coll"],
+      [`Collection& c = make(); c.add(body);`, `void other() { using Collection = Other; }`, "coll"],
+    ] as const) {
+      const { body } = await extractHandler(
+        handlerWithBody(
+          statements,
+          `void Other::add(nlohmann::json& j) { j["other"]; } void Collection::add(nlohmann::json& j) { j["coll"]; } ${helpers}`,
+        ),
+      );
+      expect(body).toEqual([expected]);
+    }
+    for (const [statements, helpers] of [
+      [
+        `ts::Foo& f = make(); f.add(body);`,
+        `namespace ts = typesense; void typesense::Foo::add(nlohmann::json& j) { j["foo"]; }`,
+      ],
+      [`typedef Outer O; O::Inner x = make(); x.add(body);`, `void Outer::Inner::add(nlohmann::json& j) { j["foo"]; }`],
+      [
+        `ts::Foo::get_instance().add(body);`,
+        `namespace ts = typesense; void typesense::Foo::add(nlohmann::json& j) { j["foo"]; }`,
+      ],
+      [
+        `TBase<int> t = make(); t.add(body);`,
+        `template <typename T> struct TBase {}; template <> struct TBase<int> { void add(nlohmann::json& j) { j["foo"]; } };`,
+      ],
+      [
+        `D d = make(); d.add(body);`,
+        `template <> void TBase<std::vector<int>>::add(nlohmann::json& j) { j["foo"]; } struct D : TBase<std::vector<int>> {};`,
+      ],
+    ] as const) {
+      const { body } = await extractHandler(handlerWithBody(statements, helpers));
+      expect(body).toEqual(["foo"]);
+    }
+    // `::Second` is the global class, never a local alias named Second.
+    const global = await extractHandler(
+      handlerWithBody(
+        `using Second = First; ::Second x = make(); x.add(body);`,
+        `void First::add(nlohmann::json& j) { j["first"]; } void Second::add(nlohmann::json& j) { j["second"]; }`,
+      ),
+    );
+    expect(global.body).toEqual(["second"]);
+  });
+
+  test("a class's base classes are the ones of the class in that namespace", async () => {
+    const helpers = `namespace a { struct Foo : public BaseA { int x; }; }
+      namespace b { struct Foo : public BaseB { int y; }; }
+      void BaseA::add(nlohmann::json& j) { j["a"]; }
+      void BaseB::add(nlohmann::json& j) { j["b"]; }
+      struct Mid : public BaseA {}; struct G : public Mid {};`;
+    for (const [statements, expected] of [
+      [`b::Foo& f = make(); f.add(body);`, ["b"]],
+      [`a::Foo& f = make(); f.add(body);`, ["a"]],
+      [`Option<b::Foo> op = make(); op.get().add(body);`, ["b"]],
+      // Foo alone could be either.
+      [`Foo& f = make(); f.add(body);`, []],
+      // A class the function defines has its own bases, where it's visible; one another function or
+      // block defines isn't this one, and an indexed class's base is never a local class.
+      [`struct Local : public BaseB {}; Local l = make(); l.add(body);`, ["b"]],
+      [`Visitor& v = make(); v.add(body);`, []],
+      [`{ struct Visitor : public BaseB {}; } Visitor& v = make(); v.add(body);`, []],
+      [`switch (n) { case 1: struct L : public BaseB {}; L l = make(); l.add(body); }`, ["b"]],
+      [`\n#ifdef FOO\nstruct L : public BaseB {};\nL l = make(); l.add(body);\n#endif\n`, ["b"]],
+      [`\n#ifdef FOO\nstruct L : public BaseB {};\n#endif\nL l = make(); l.add(body);`, ["b"]],
+      [`struct Mid : public BaseB {}; G& g = make(); g.add(body);`, ["a"]],
+    ] as const) {
+      const { body } = await extractHandler(
+        handlerWithBody(statements, `${helpers} void other() { struct Visitor : public BaseA {}; }`),
+      );
+      expect(body).toEqual(expected);
+    }
+  });
+
+  test("a declared class is the one spelled out, not one whose name differs only in case or underscores", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(`Foo_Bar& x = make(); x.add(body);`, `void FooBar::add(nlohmann::json& j) { j["wrong"]; }`),
+    );
+    expect(body).toEqual([]);
+  });
+
+  test("a namespace-qualified declared class is the one in that namespace", async () => {
+    const adds = `void a::Foo::add(nlohmann::json& j) { j["wrong"]; }
+                  void b::Foo::add(nlohmann::json& j) { j["right"]; }`;
+    for (const statements of [
+      `b::Foo& f = make(); f.add(body);`,
+      `Option<b::Foo> op = make(); op.get().add(body);`,
+      `b::Foo::get_instance().add(body);`,
+      `b::Foo<int>::get_instance().add(body);`,
+      `b::Foo<std::vector<int>>::get_instance().add(body);`,
+    ]) {
+      const { body } = await extractHandler(handlerWithBody(statements, adds));
+      expect(body).toEqual(["right"]);
+    }
+  });
+
+  test("picks the method from the T of a parenthesized Option<T> receiver's get()", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `Option<Second> op = make(); (op).get().add(body);`,
+        `void First::add(nlohmann::json& j) { j["wrong"]; }
+         void Second::add(nlohmann::json& j) { j["right"]; }`,
+      ),
+    );
+    expect(body).toEqual(["right"]);
   });
 
   test("a lambda called with arguments resolves names where it was made, and reads them where it runs", async () => {
