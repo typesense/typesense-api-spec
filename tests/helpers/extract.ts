@@ -1,5 +1,5 @@
 import { extractRouteData } from "../../src/analysis.js";
-import { indexFunctions } from "../../src/symbols.js";
+import { indexSource } from "../../src/symbols.js";
 import type { CollectedParameter, HttpMethod } from "../../src/types.js";
 import { inMemoryRepo, nextBranch, stubGithub } from "./fake-github.js";
 
@@ -23,7 +23,7 @@ export interface Extracted {
 export async function extractHandler(cpp: string, options: ExtractOptions = {}): Promise<Extracted> {
   const restore = stubGithub(inMemoryRepo({ "src/core_api.cpp": cpp }));
   try {
-    const functions = await indexFunctions("", [], nextBranch());
+    const sourceIndex = await indexSource("", [], nextBranch());
     const result = extractRouteData(
       {
         method: options.method ?? "POST",
@@ -31,7 +31,7 @@ export async function extractHandler(cpp: string, options: ExtractOptions = {}):
         handler: "handler",
         source: { filePath: "fixture", line: 1, column: 1 },
       },
-      functions,
+      sourceIndex,
       new Map(Object.entries(options.constants ?? {})),
       options.maxCallDepth ?? 8,
       { enabled: false, routeFilter: undefined },

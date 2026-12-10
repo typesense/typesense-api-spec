@@ -431,6 +431,317 @@ describe("helper calls", () => {
     expect(body).toEqual([]);
   });
 
+  test("picks the method from the T of an Option<T> receiver's get()", async () => {
+    // As in `Option<api_key_t> key_op = ...; key_op.get().to_json()`.
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `Option<Second> op = make(); op.get().add(body);`,
+        `void First::add(nlohmann::json& j) { j["wrong"]; }
+         void Second::add(nlohmann::json& j) { j["right"]; }`,
+      ),
+    );
+    expect(body).toEqual(["right"]);
+  });
+
+  test("doesn't borrow another class's method for an Option<T> whose T has none", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `Option<Second> op = make(); op.get().add(body);`,
+        `void First::add(nlohmann::json& j) { j["wrong"]; }`,
+      ),
+    );
+    expect(body).toEqual([]);
+  });
+
+  test("picks the method from the T of an Option<T> parameter's get()", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `forward(make(), body);`,
+        `void First::add(nlohmann::json& j) { j["wrong"]; }
+         void Second::add(nlohmann::json& j) { j["right"]; }
+         void forward(const Option<Second>& op, nlohmann::json& j) { op.get().add(j); }`,
+      ),
+    );
+    expect(body).toEqual(["right"]);
+  });
+
+  test("picks the method from the T of an east-const Option<T> parameter's get()", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `forward(make(), body);`,
+        `void First::add(nlohmann::json& j) { j["wrong"]; }
+         void Second::add(nlohmann::json& j) { j["right"]; }
+         void forward(Option<Second> const& op, nlohmann::json& j) { op.get().add(j); }`,
+      ),
+    );
+    expect(body).toEqual(["right"]);
+  });
+
+  test("picks the method from the T of an Option<T> lambda parameter's get()", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `auto f = [&](const Option<Second>& op) { op.get().add(body); }; f(make());`,
+        `void First::add(nlohmann::json& j) { j["wrong"]; }
+         void Second::add(nlohmann::json& j) { j["right"]; }`,
+      ),
+    );
+    expect(body).toEqual(["right"]);
+  });
+
+  test("picks the method from the T of an Option<T> loop variable's get()", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `for (const Option<Second>& op : ops) { op.get().add(body); }`,
+        `void First::add(nlohmann::json& j) { j["wrong"]; }
+         void Second::add(nlohmann::json& j) { j["right"]; }`,
+      ),
+    );
+    expect(body).toEqual(["right"]);
+  });
+
+  test("an init-capture has the type of the variable it copies", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `Option<Second> op = make(); auto f = [op = op]() { op.get().add(body); }; f();`,
+        `void First::add(nlohmann::json& j) { j["wrong"]; }
+         void Second::add(nlohmann::json& j) { j["right"]; }`,
+      ),
+    );
+    expect(body).toEqual(["right"]);
+  });
+
+  test("a local declared auto from another variable has that variable's type", async () => {
+    const adds = `void First::add(nlohmann::json& j) { j["wrong"]; }
+                  void Second::add(nlohmann::json& j) { j["right"]; }`;
+    for (const copy of [`auto copy = op;`, `auto copy{op};`, `auto f = [copy = std::move(op)]() {}; auto copy = op;`]) {
+      const { body } = await extractHandler(
+        handlerWithBody(`Option<Second> op = make(); ${copy} copy.get().add(body);`, adds),
+      );
+      expect(body).toEqual(["right"]);
+    }
+    const moved = await extractHandler(
+      handlerWithBody(`Option<Second> op = make(); auto f = [o = std::move(op)]() { o.get().add(body); }; f();`, adds),
+    );
+    expect(moved.body).toEqual(["right"]);
+  });
+
+  test("an Option<T> hidden by a catch parameter of the same name isn't used", async () => {
+    // Second::add comes first, so a catch parameter without its type would pick it.
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `Option<Second> op = make(); try { run(); } catch (Option<First>& op) { op.get().add(body); }`,
+        `void Second::add(nlohmann::json& j) { j["second"]; }
+         void First::add(nlohmann::json& j) { j["first"]; }`,
+      ),
+    );
+    expect(body).toEqual(["first"]);
+  });
+
+  test("doesn't take a free function for a method on an Option<T>'s T", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(`Option<Second> op = make(); op.get().add(body);`, `void add(nlohmann::json& j) { j["wrong"]; }`),
+    );
+    expect(body).toEqual([]);
+  });
+
+  test("finds a method that T inherits from a base class defined in the indexed source", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `Option<Derived> op = make(); op.get().add(body);`,
+        `struct Derived : public Base {};
+         void First::add(nlohmann::json& j) { j["wrong"]; }
+         void Base::add(nlohmann::json& j) { j["right"]; }`,
+      ),
+    );
+    expect(body).toEqual(["right"]);
+  });
+
+  test("doesn't borrow a method for a declared class that has no indexed methods", async () => {
+    // Derived's own methods, and its base classes, are in a header the extractor doesn't read.
+    const { body } = await extractHandler(
+      handlerWithBody(`Derived& d = make(); d.add(body);`, `void First::add(nlohmann::json& j) { j["wrong"]; }`),
+    );
+    expect(body).toEqual([]);
+    // A template parameter or a type alias names no particular class, and a class with a base named
+    // through one could have any base, so the call falls back to the method's name.
+    for (const [call, helpers] of [
+      [
+        `forward(thing, body);`,
+        `template <typename T> void forward(T& payload, nlohmann::json& j) { payload.add(j); }`,
+      ],
+      [
+        `Box<Thing> box; box.go(thing, body);`,
+        `template <typename T> struct Box { void go(T& p, nlohmann::json& j) { p.add(j); } };`,
+      ],
+      [`auto f = [&]<typename T>(T& p, nlohmann::json& j) { p.add(j); }; f(thing, body);`, ``],
+      [
+        `forward(thing, body);`,
+        `template <typename T> concept C = true;
+         template <C T> void forward(T& payload, nlohmann::json& j) { payload.add(j); }`,
+      ],
+      // Inside the template, T is the parameter, not an alias elsewhere.
+      [
+        `forward(thing, body);`,
+        `struct S { using T = Second; }; using T = Second;
+         template <typename T> void forward(T& payload, nlohmann::json& j) { payload.add(j); }`,
+      ],
+      [`auto f = [&]<typename T>(T& p, nlohmann::json& j) { T copy = p; copy.add(j); }; f(thing, body);`, ``],
+      [`auto f = [&]<typename T>(Option<T>& p, nlohmann::json& j) { p.get().add(j); }; f(thing, body);`, ``],
+      [`using Op = Second; Op x = make(); x.add(body);`, ``],
+      [`h(thing, body);`, `typedef Second Op; void h(Op& x, nlohmann::json& j) { x.add(j); }`],
+      [`Option<Op> op = make(); op.get().add(body);`, `namespace a { using Op = Second; }`],
+      [`a::Op x = make(); x.add(body);`, `namespace a { using Op = Second; }`],
+      [`using namespace a; Op x = make(); x.add(body);`, `namespace a { using Op = Second; }`],
+      [`\n#ifdef FOO\nusing Op = Second;\n#endif\nOp x = make(); x.add(body);`, ``],
+      [`using B = Second; struct L : B {}; L l = make(); l.add(body);`, ``],
+      [`G<Second> g = make(); g.add(body);`, `template <class B> struct G : B {};`],
+      [
+        `Box<Second> b = make(); b.run(body);`,
+        `template <typename T> struct Box { using value_type = T; void run(nlohmann::json& j) { value_type v = make(); v.add(j); } };`,
+      ],
+      [
+        `Derived d = make(); d.run(body);`,
+        `struct Holder { using Op = Second; }; struct Derived : Holder { void run(nlohmann::json& j) { Op o = make(); o.add(j); } };`,
+      ],
+    ] as const) {
+      const template = await extractHandler(
+        handlerWithBody(call, `void First::add(nlohmann::json& j) { j["by_name"]; } ${helpers}`),
+      );
+      expect(template.body).toEqual(["by_name"]);
+    }
+    // A name that isn't an alias, or a spelling that goes through one, is what it says.
+    for (const [statements, helpers, expected] of [
+      [`Collection& c = make(); c.add(body);`, `typedef void (Collection::*Handler)(int);`, "coll"],
+      [`Collection& c = make(); c.add(body);`, `struct D : Collection { using Collection::Collection; };`, "coll"],
+      [`std::shared_ptr<Collection> c = make(); c->add(body);`, `using std::shared_ptr;`, "coll"],
+      [
+        `a::Foo& f = make(); f.add(body);`,
+        `namespace a { inline namespace v1 { struct Foo {}; } } void a::v1::Foo::add(nlohmann::json& j) { j["foo"]; }`,
+        "foo",
+      ],
+      [`switch (n) { Collection* c; case 1: c = make(); c->add(body); }`, ``, "coll"],
+      [`switch (n) { case 1: Collection* c; case 2: c = make(); c->add(body); }`, ``, "coll"],
+      [`Collection& c = make(); c.add(body);`, `void other() { using Collection = Other; }`, "coll"],
+    ] as const) {
+      const { body } = await extractHandler(
+        handlerWithBody(
+          statements,
+          `void Other::add(nlohmann::json& j) { j["other"]; } void Collection::add(nlohmann::json& j) { j["coll"]; } ${helpers}`,
+        ),
+      );
+      expect(body).toEqual([expected]);
+    }
+    for (const [statements, helpers] of [
+      [
+        `ts::Foo& f = make(); f.add(body);`,
+        `namespace ts = typesense; void typesense::Foo::add(nlohmann::json& j) { j["foo"]; }`,
+      ],
+      [`typedef Outer O; O::Inner x = make(); x.add(body);`, `void Outer::Inner::add(nlohmann::json& j) { j["foo"]; }`],
+      [
+        `ts::Foo::get_instance().add(body);`,
+        `namespace ts = typesense; void typesense::Foo::add(nlohmann::json& j) { j["foo"]; }`,
+      ],
+      [
+        `TBase<int> t = make(); t.add(body);`,
+        `template <typename T> struct TBase {}; template <> struct TBase<int> { void add(nlohmann::json& j) { j["foo"]; } };`,
+      ],
+      [
+        `D d = make(); d.add(body);`,
+        `template <> void TBase<std::vector<int>>::add(nlohmann::json& j) { j["foo"]; } struct D : TBase<std::vector<int>> {};`,
+      ],
+    ] as const) {
+      const { body } = await extractHandler(handlerWithBody(statements, helpers));
+      expect(body).toEqual(["foo"]);
+    }
+    // `::Second` is the global class, never a local alias named Second.
+    const global = await extractHandler(
+      handlerWithBody(
+        `using Second = First; ::Second x = make(); x.add(body);`,
+        `void First::add(nlohmann::json& j) { j["first"]; } void Second::add(nlohmann::json& j) { j["second"]; }`,
+      ),
+    );
+    expect(global.body).toEqual(["second"]);
+  });
+
+  test("a class's base classes are the ones of the class in that namespace", async () => {
+    const helpers = `namespace a { struct Foo : public BaseA { int x; }; }
+      namespace b { struct Foo : public BaseB { int y; }; }
+      void BaseA::add(nlohmann::json& j) { j["a"]; }
+      void BaseB::add(nlohmann::json& j) { j["b"]; }
+      struct Mid : public BaseA {}; struct G : public Mid {};`;
+    for (const [statements, expected] of [
+      [`b::Foo& f = make(); f.add(body);`, ["b"]],
+      [`a::Foo& f = make(); f.add(body);`, ["a"]],
+      [`Option<b::Foo> op = make(); op.get().add(body);`, ["b"]],
+      // Foo alone could be either.
+      [`Foo& f = make(); f.add(body);`, []],
+      // A class the function defines has its own bases, where it's visible; one another function or
+      // block defines isn't this one, and an indexed class's base is never a local class.
+      [`struct Local : public BaseB {}; Local l = make(); l.add(body);`, ["b"]],
+      [`Visitor& v = make(); v.add(body);`, []],
+      [`{ struct Visitor : public BaseB {}; } Visitor& v = make(); v.add(body);`, []],
+      [`switch (n) { case 1: struct L : public BaseB {}; L l = make(); l.add(body); }`, ["b"]],
+      [`\n#ifdef FOO\nstruct L : public BaseB {};\nL l = make(); l.add(body);\n#endif\n`, ["b"]],
+      [`\n#ifdef FOO\nstruct L : public BaseB {};\n#endif\nL l = make(); l.add(body);`, ["b"]],
+      [`struct Mid : public BaseB {}; G& g = make(); g.add(body);`, ["a"]],
+    ] as const) {
+      const { body } = await extractHandler(
+        handlerWithBody(statements, `${helpers} void other() { struct Visitor : public BaseA {}; }`),
+      );
+      expect(body).toEqual(expected);
+    }
+  });
+
+  test("a declared class is the one spelled out, not one whose name differs only in case or underscores", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(`Foo_Bar& x = make(); x.add(body);`, `void FooBar::add(nlohmann::json& j) { j["wrong"]; }`),
+    );
+    expect(body).toEqual([]);
+  });
+
+  test("a namespace-qualified declared class is the one in that namespace", async () => {
+    const adds = `void a::Foo::add(nlohmann::json& j) { j["wrong"]; }
+                  void b::Foo::add(nlohmann::json& j) { j["right"]; }`;
+    for (const statements of [
+      `b::Foo& f = make(); f.add(body);`,
+      `Option<b::Foo> op = make(); op.get().add(body);`,
+      `b::Foo::get_instance().add(body);`,
+      `b::Foo<int>::get_instance().add(body);`,
+      `b::Foo<std::vector<int>>::get_instance().add(body);`,
+    ]) {
+      const { body } = await extractHandler(handlerWithBody(statements, adds));
+      expect(body).toEqual(["right"]);
+    }
+  });
+
+  test("picks the method from the T of a parenthesized Option<T> receiver's get()", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `Option<Second> op = make(); (op).get().add(body);`,
+        `void First::add(nlohmann::json& j) { j["wrong"]; }
+         void Second::add(nlohmann::json& j) { j["right"]; }`,
+      ),
+    );
+    expect(body).toEqual(["right"]);
+  });
+
+  test("a lambda called with arguments resolves names where it was made, and reads them where it runs", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `Option<Second> op = make(); auto f = [&](nlohmann::json& j) { op.get().add(j); }; { Option<First> op = other(); f(body); }`,
+        `void Second::add(nlohmann::json& j) { j["right"]; }
+         void First::add(nlohmann::json& j) { j["wrong"]; }`,
+      ),
+    );
+    expect(body).toEqual(["right"]);
+    const reference = await extractHandler(
+      handlerWithBody(
+        `nlohmann::json j; auto f = [&](const std::string& s) { j[s]; }; j = body["a"]; if (flag) { j = body["b"]; f("leaf"); }`,
+      ),
+    );
+    expect(reference.body).toEqual(["a", "b", "b.leaf"]);
+  });
+
   test("still borrows a method for a class guessed from the receiver's name", async () => {
     // `collection` names Collection, but the variable holds a Thing.
     const { body } = await extractHandler(
@@ -1065,6 +1376,43 @@ describe("constants", () => {
     expect(query).toEqual(["limit"]);
   });
 
+  test("a key joined with + from constants and literals gets its full name", async () => {
+    const { body } = await extractHandler(handlerWithBody(`body[SEARCH_LABEL + "_" + MIN];`), {
+      constants: { SEARCH_LABEL: "search", MIN: "min" },
+    });
+    expect(body).toEqual(["search_min"]);
+  });
+
+  test("a key joined from a class constant, a local and a helper's string parameter gets its full name", async () => {
+    // As in `AppMetrics::get`, which builds `/stats.json` keys.
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `AppMetrics::get_instance().get(body, "latency_ms");`,
+        `void AppMetrics::get(nlohmann::json& result, const std::string& latency_key) {
+           auto MIN = "min_";
+           auto SEARCH_LATENCY_MIN_KEY = SEARCH_LABEL + "_" + MIN + latency_key;
+           result[SEARCH_LATENCY_MIN_KEY];
+         }`,
+      ),
+      { constants: { "AppMetrics::SEARCH_LABEL": "search" } },
+    );
+    expect(body).toEqual(["search_min_latency_ms"]);
+  });
+
+  test("resolves a key built with std::string(CONSTANT)", async () => {
+    const { body } = await extractHandler(handlerWithBody(`body[std::string(SOME_KEY)];`), {
+      constants: { SOME_KEY: "resolved_key" },
+    });
+    expect(body).toEqual(["resolved_key"]);
+  });
+
+  test("a joined key with an unknown part names no field", async () => {
+    const { body } = await extractHandler(handlerWithBody(`body[SOME_KEY + compute()];`), {
+      constants: { SOME_KEY: "resolved_key" },
+    });
+    expect(body).toEqual([]);
+  });
+
   test("resolves a plain constant identifier", async () => {
     const { body } = await extractHandler(handlerWithBody(`body[SOME_KEY];`), {
       constants: { SOME_KEY: "resolved_key" },
@@ -1274,13 +1622,257 @@ describe("local names and constants", () => {
     expect(body).toContain("from_local");
   });
 
+  test("a const local declared in an if's initializer resolves to its string literal", async () => {
+    const { body } = await extractHandler(handlerWithBody(`if (const std::string key = "a"; flag) { body[key]; }`));
+    expect(body).toEqual(["a"]);
+  });
+
   test("a non-const local does not resolve to its initial string", async () => {
     const { body } = await extractHandler(handlerWithBody(`std::string key = ""; key = compute(); body[key];`));
     expect(body).not.toContain("");
   });
 
+  test("a local that's appended to or reassigned no longer names a key", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `std::string KEY = "search_"; KEY += suffix; body[KEY]; auto PART = "a"; PART = compute(); body[PART];`,
+      ),
+    );
+    expect(body).toEqual([]);
+  });
+
+  test("reassigning a local from a read of itself keeps the key it read", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(`std::string KEY = "a"; KEY = body[KEY].get<std::string>();`),
+    );
+    expect(body).toEqual(["a"]);
+  });
+
+  test("a compound assignment reads the key before the local forgets it", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(`std::string KEY = "a"; KEY += body[KEY].get<std::string>();`),
+    );
+    expect(body).toEqual(["a"]);
+  });
+
+  test("a chained assignment reads the key before either local forgets it", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(`std::string A = "a"; std::string B = "b"; A = B = body[A].get<std::string>();`),
+    );
+    expect(body).toEqual(["a"]);
+  });
+
+  test("reassigning a JSON alias from its own field reads the field from the old value", async () => {
+    const { body } = await extractHandler(handlerWithBody(`nlohmann::json x = body; x = x["a"]; x["b"];`));
+    expect(body).toEqual(["a", "a.b"]);
+  });
+
+  test("an init-capture takes its initializer's string", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(`std::string KEY = "a"; auto f = [KEY = KEY]() { body[KEY]; }; f();`),
+    );
+    expect(body).toEqual(["a"]);
+  });
+
+  test("an init-capture takes its initializer's alias", async () => {
+    const copied = await extractHandler(handlerWithBody(`auto& j = body; auto f = [j = j]() { j["x"]; }; f();`));
+    expect(copied.body).toEqual(["x"]);
+    const sameName = await extractHandler(handlerWithBody(`auto f = [body = body]() { body["x"]; }; f();`));
+    expect(sameName.body).toEqual(["x"]);
+  });
+
+  test("an init-capture's initializer is read where the lambda is made", async () => {
+    const { body } = await extractHandler(handlerWithBody(`auto f = [j = body["inner"]]() { j["leaf"]; }; f();`));
+    expect(body).toEqual(["inner", "inner.leaf"]);
+  });
+
+  test("assigning to a by-copy capture in a mutable lambda leaves the outer local alone", async () => {
+    const named = await extractHandler(
+      handlerWithBody(`std::string KEY = "a"; auto f = [KEY]() mutable { KEY += "x"; }; f(); body[KEY];`),
+    );
+    expect(named.body).toEqual(["a"]);
+    const byDefault = await extractHandler(
+      handlerWithBody(`std::string KEY = "a"; auto f = [=]() mutable { KEY = compute(); }; f(); body[KEY];`),
+    );
+    expect(byDefault.body).toEqual(["a"]);
+  });
+
+  test("an assignment inside a lambda doesn't make the enclosing scope forget its key", async () => {
+    // The lambda can run anywhere, more than once, or not at all.
+    const make = `std::string KEY = "a"; auto f = [&]() { KEY = compute(); };`;
+    for (const use of [`body[KEY]; f();`, `f(); body[KEY];`, `run_now(f); body[KEY];`]) {
+      const { body } = await extractHandler(handlerWithBody(`${make} ${use}`));
+      expect(body).toEqual(["a"]);
+    }
+    const inside = await extractHandler(
+      handlerWithBody(`std::string KEY = "a"; auto f = [&]() { KEY = compute(); body[KEY]; }; f();`),
+    );
+    expect(inside.body).toEqual([]);
+  });
+
+  test("a lambda is followed again when a string it captures differs", async () => {
+    const reread = await extractHandler(
+      handlerWithBody(
+        `std::string KEY = "a"; auto f = [&](nlohmann::json& j) { j[KEY]; }; if (flag) { KEY = compute(); f(body); } f(body);`,
+      ),
+    );
+    expect(reread.body).toEqual(["a"]);
+    const helper = await extractHandler(
+      handlerWithBody(
+        `read(body, "a"); read(body, "b");`,
+        `void read(nlohmann::json& j, const std::string& prefix) { auto f = [&](nlohmann::json& x) { x[prefix]; }; f(j); }`,
+      ),
+    );
+    expect(helper.body).toEqual(["a", "b"]);
+  });
+
+  test("a name declared after a lambda doesn't hide the one the lambda saw", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `const std::string KEY = "a"; { auto f = [&](nlohmann::json& j) { j[KEY]; }; const std::string KEY = "b"; f(body); }`,
+      ),
+    );
+    expect(body).toEqual(["a"]);
+    const current = await extractHandler(
+      handlerWithBody(
+        `nlohmann::json j = body["x"]; { auto f = [&](const std::string& s) { j[s]; }; j = body["y"]; nlohmann::json j = other(); f("leaf"); }`,
+      ),
+    );
+    expect(current.body).toEqual(["x", "y", "y.leaf"]);
+  });
+
+  test("a lambda called with arguments sees its copies as they were when it was made", async () => {
+    const copiedKey = await extractHandler(
+      handlerWithBody(
+        `std::string KEY = "a"; auto f = [KEY](nlohmann::json& j) { j[KEY]; }; KEY = compute(); f(body);`,
+      ),
+    );
+    expect(copiedKey.body).toEqual(["a"]);
+    const copiedAlias = await extractHandler(
+      handlerWithBody(
+        `nlohmann::json j = body["a"]; auto f = [k = j](const std::string& s) { k["leaf"]; }; j = body["b"]; f("s");`,
+      ),
+    );
+    expect(copiedAlias.body).toEqual(["a", "a.leaf", "b"]);
+  });
+
+  test("an assignment in one branch doesn't reach the branches that run instead of it", async () => {
+    const key = `std::string KEY = "a";`;
+    for (const branches of [
+      `if (flag) { KEY = compute(); } else { body[KEY]; }`,
+      `if (flag) { KEY = compute(); } else if (body[KEY].is_string()) { run(); }`,
+      `switch (n) { case 1: KEY = compute(); break; case 2: body[KEY]; break; }`,
+      `try { KEY = compute(); run(); } catch (const std::exception& e) { body[KEY]; }`,
+      `flag ? (KEY = compute()) : body[KEY].get<std::string>();`,
+    ]) {
+      const { body } = await extractHandler(handlerWithBody(`${key} ${branches}`));
+      expect(body).toEqual(["a"]);
+    }
+  });
+
+  test("an assignment that may not run leaves the enclosing scope's key", async () => {
+    for (const statements of [
+      `if (flag) { KEY = compute(); } body[KEY];`,
+      `if (flag) { KEY = compute(); return false; } body[KEY];`,
+      `while (flag) { KEY = compute(); } body[KEY];`,
+      `try { KEY = compute(); run(); } catch (...) { } body[KEY];`,
+      `try { run(); } catch (...) { KEY = compute(); } body[KEY];`,
+      `do { if (flag) break; KEY = compute(); } while (false); body[KEY];`,
+      `if (flag && !(KEY = compute()).empty()) { run(); } body[KEY];`,
+      `if (flag) goto skip; KEY = compute(); skip: body[KEY];`,
+      `label: if (flag) { KEY = compute(); } body[KEY];`,
+      `[[likely]] if (flag) { KEY = compute(); } body[KEY];`,
+      `\n#ifdef FOO\nKEY = compute();\n#else\nbody[KEY];\n#endif\nbody[KEY];`,
+      `\n#ifdef FOO\nif (flag) { KEY = compute(); } else { body[KEY]; }\n#endif\n`,
+      `{\n#ifdef FOO\nstd::string KEY = "b";\n#endif\nKEY = compute(); } body[KEY];`,
+      `do { if (flag) break; } while ((KEY = compute()).empty()); body[KEY];`,
+      `if (flag and !(KEY = compute()).empty()) { run(); } body[KEY];`,
+      `auto n = sizeof(KEY = compute()); body[KEY];`,
+      `run(KEY = compute(), body[KEY]);`,
+      `switch (n) { [[likely]] case 1: KEY = compute(); break; case 2: body[KEY]; break; }`,
+      `switch (n) { case 1: KEY = compute(); break; [[unlikely]] case 2: body[KEY]; break; }`,
+      `switch (n) { case 1: KEY = compute(); break; next: case 2: body[KEY]; break; }`,
+      `switch (n) { case 0: { KEY = compute(); case 1: body[KEY]; } }`,
+      `switch (n) { KEY = compute(); case 1: body[KEY]; }`,
+      `switch (n) { case 1: using std::string; KEY = compute(); break; case 2: body[KEY]; break; }`,
+      `switch (n) { case 1: run();\n#ifdef FOO\nrun();\n#endif\nKEY = compute(); break; case 2: body[KEY]; }`,
+      `{\n#ifdef FOO\nkept: std::string KEY = "b";\n#endif\nKEY = compute(); } body[KEY];`,
+    ]) {
+      const { body } = await extractHandler(handlerWithBody(`std::string KEY = "a"; ${statements}`));
+      expect(body).toEqual(["a"]);
+    }
+    // A declaration in an #ifdef may hide the outer variable, but an assignment after it may also be
+    // to the outer one, which then reads the body.
+    const hidden = await extractHandler(
+      handlerWithBody(
+        `nlohmann::json doc; if (flag) {\n#ifdef FOO\nnlohmann::json doc;\n{ nlohmann::json other; }\n#endif\ndoc = body; } doc["a"];`,
+      ),
+    );
+    expect(hidden.body).toEqual(["a"]);
+  });
+
+  test("a for loop's update runs after its body", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(`for (std::string KEY = "a"; flag; KEY = compute()) { body[KEY]; }`),
+    );
+    expect(body).toEqual(["a"]);
+  });
+
+  test("assigning a qualified name leaves a local with its last name alone", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(`const std::string KEY = "a"; Config::KEY = compute(); body[KEY];`),
+    );
+    expect(body).toEqual(["a"]);
+  });
+
+  test("a structured binding declares every name it binds", async () => {
+    const assigned = await extractHandler(
+      handlerWithBody(`std::string KEY = "a"; { auto [v, KEY] = make(); KEY = compute(); } body[KEY];`),
+    );
+    expect(assigned.body).toEqual(["a"]);
+    const read = await extractHandler(handlerWithBody(`std::string KEY = "a"; { auto [v, KEY] = make(); body[KEY]; }`));
+    expect(read.body).toEqual([]);
+    // A binding inside a lambda in the initializer belongs to the lambda.
+    const inLambda = await extractHandler(
+      handlerWithBody(`std::string KEY = "a"; auto f = [&](int n) { auto [KEY, v] = g(); }; body[KEY];`),
+    );
+    expect(inLambda.body).toEqual(["a"]);
+  });
+
+  test("a range-for reads its range before its own variable hides an outer one", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(`nlohmann::json x = body; for (auto& x : x["items"]) { x["id"]; }`),
+    );
+    expect(body).toEqual(["items", "items[].id"]);
+  });
+
+  test("a helper's string parameter that's appended to no longer names a key", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(
+        `read_key(body, "first");`,
+        `void read_key(nlohmann::json& j, std::string label) { label += suffix; j[label]; }`,
+      ),
+    );
+    expect(body).toEqual([]);
+  });
+
   test("a loop variable hides a constant of the same name", async () => {
     const { body } = await extractHandler(handlerWithBody(`for (auto& label : names) { body[label]; }`), {
+      constants: { label: "wrong" },
+    });
+    expect(body).not.toContain("wrong");
+  });
+
+  test("a catch parameter hides a constant of the same name", async () => {
+    const { body } = await extractHandler(
+      handlerWithBody(`try { run(); } catch (const std::string& label) { body[label]; }`),
+      { constants: { label: "wrong" } },
+    );
+    expect(body).not.toContain("wrong");
+  });
+
+  test("a lambda init-capture hides a constant of the same name", async () => {
+    const { body } = await extractHandler(handlerWithBody(`auto f = [label = compute()]() { body[label]; }; f();`), {
       constants: { label: "wrong" },
     });
     expect(body).not.toContain("wrong");

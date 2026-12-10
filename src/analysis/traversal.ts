@@ -1,9 +1,25 @@
-import { parseCppCached, findFirstNamedNode, walkNamed, childForField, extractDeclaratorName } from "../cpp-ast.js";
+import {
+  aliasNames,
+  parseCppCached,
+  findFirstNamedNode,
+  walkNamed,
+  childForField,
+  extractDeclaratorName,
+  parameterDeclarations,
+  enclosingScopeNames,
+  isInFunction,
+  lambdaTemplateParameters,
+  preprocessorBranches,
+  writtenBaseNames,
+  writtenTypeName,
+} from "../cpp-ast.js";
+import { isAliasName, knownBases, withoutAliasQualifier } from "../symbols.js";
 import { MAP_KEY_SEGMENT, normalizePathSegments } from "../text.js";
 import type { SyntaxNode } from "tree-sitter";
 import { isValueType } from "../types.js";
 import type {
   AliasTarget,
+  ClassBases,
   ExtractionContext,
   FunctionDefinition,
   SourceLocation,
@@ -86,6 +102,16 @@ interface KeyTable {
   readonly valueType: TypePrimitives | undefined;
 }
 
+/** What a lambda closes over, recorded where it is made. */
+interface Closure {
+  /** Where it was made: the names in its body resolve there. */
+  readonly scope: AnalysisState;
+  /** Its copies, `[KEY]`, `[=]` and `[k = ...]`, holding what they held when it was made. */
+  readonly copies: AnalysisState;
+  /** The names `scope` declared when it was made; one declared there later hides nothing from it. */
+  readonly declaredThen: ReadonlySet<string>;
+}
+
 interface AnalysisState {
   readonly aliases: Map<string, AliasTarget>;
   readonly constants: Map<string, string>;
@@ -94,10 +120,31 @@ interface AnalysisState {
   readonly parent: AnalysisState | undefined;
   /** A branch, loop body, catch block or lambda, which can be skipped when the enclosing scope runs. */
   readonly mayNotRun: boolean;
-  /** Variables declared in this scope (they shadow outer ones), with their declared type. */
-  readonly declared: Map<string, string>;
+  /**
+   * Variables this scope owns, with the type node they were declared with: its declarations, and in
+   * a lambda, the variables it captures by copy. They shadow outer ones, and assigning to them stays here.
+   */
+  readonly declared: Map<string, SyntaxNode | undefined>;
+  /**
+   * A scope that can stop partway, such as a try block, or that runs instead of a sibling, such as a
+   * case of a switch. Like a scope that may not run, an assignment in it doesn't make the enclosing
+   * scopes forget a string.
+   */
+  readonly isolatesForgets: boolean;
+  /**
+   * The function can jump into the middle of a block, with a goto or a case label inside a block, and
+   * so past any assignment: no assignment in it forgets a string.
+   */
+  readonly jumpsPastAssignments: boolean;
   /** Lambdas assigned to local variables, followed when they are called. */
   readonly lambdas: Map<string, SyntaxNode>;
+  /**
+   * Names a preprocessor branch in this scope declares. Which branch is compiled isn't known, so each
+   * may hide the outer variable: assigning it doesn't make the outer one forget its string.
+   */
+  readonly mayHide: Set<string>;
+  /** By lambda node id: what each lambda made in this function closes over. Shared by the whole function. */
+  readonly closures: Map<number, Closure>;
   /** Local tables of known keys, such as `{{QUERY_BY, &search_fields}, ...}`. */
   readonly keyTables: Map<string, KeyTable>;
   readonly definition: FunctionDefinition;
@@ -157,14 +204,27 @@ export function analyzeFunction(
   definition.parameters.forEach((parameter) => constants.delete(parameter.name));
   context.boundStrings.forEach((value, name) => constants.set(name, value));
 
+  // symbols.ts reads the parameters the same way, so these line up with definition.parameters.
+  const parameterNodes = parameterDeclarations(
+    functionNode === undefined ? undefined : childForField(functionNode, "declarator"),
+  );
   const state: AnalysisState = {
     aliases: inheritedAliases,
     constants,
     valueTypes: new Map<string, TypePrimitives>(),
     parent: undefined,
     mayNotRun: false,
-    declared: new Map(definition.parameters.map((parameter) => [parameter.name, parameter.typeText])),
+    declared: new Map(
+      definition.parameters.map((parameter, index) => {
+        const parameterNode = parameterNodes[index];
+        return [parameter.name, parameterNode === undefined ? undefined : childForField(parameterNode, "type")];
+      }),
+    ),
+    isolatesForgets: false,
+    jumpsPastAssignments: jumpsPastAssignments(bodyNode),
     lambdas: new Map<string, SyntaxNode>(),
+    mayHide: new Set<string>(),
+    closures: new Map<number, Closure>(),
     keyTables: new Map<string, KeyTable>(),
     definition,
     collector,
@@ -252,17 +312,30 @@ function analyzeStatement(
     return;
   }
 
-  if (
-    statement.type === "while_statement" ||
-    statement.type === "do_statement" ||
-    statement.type === "switch_statement"
-  ) {
+  if (statement.type === "switch_statement") {
+    const scopedState = cloneState(state);
+    analyzeOptionalDeclaration(childForField(statement, "condition"), scopedState, context, visited, depth);
+    const bodyState = cloneState(scopedState, true);
+    // Code before the first case only runs when a goto jumps into it, and a case can be jumped to
+    // directly, so what one of them assigns doesn't reach another.
+    switchBodyGroups(childForField(statement, "body")?.namedChildren ?? []).forEach((statements) => {
+      const groupState = cloneState(bodyState, false, true);
+      statements.forEach((child) => analyzeStatement(child, groupState, context, visited, depth));
+      // The switch body is one scope: what one case, or the code before them, declares, the later cases see.
+      groupState.declared.forEach((type, name) => declareName(bodyState, name, type));
+    });
+    return;
+  }
+
+  if (statement.type === "while_statement" || statement.type === "do_statement") {
     const scopedState = cloneState(state);
     const body = childForField(statement, "body");
     // In source order, so a do-while's condition sees what its body assigned.
     statement.namedChildren.forEach((child) => {
       if (child.id === body?.id) {
-        analyzeStatement(child, cloneState(scopedState, statement.type !== "do_statement"), context, visited, depth);
+        // A do body always starts, but a break or continue can stop it partway.
+        const isDo = statement.type === "do_statement";
+        analyzeStatement(child, cloneState(scopedState, !isDo, isDo), context, visited, depth);
       } else {
         analyzeOptionalDeclaration(child, scopedState, context, visited, depth);
       }
@@ -282,10 +355,19 @@ function analyzeStatement(
 
   if (statement.type === "try_statement") {
     statement.namedChildren.forEach((child) => {
-      const isCatch = child.type === "catch_clause";
-      const block = isCatch ? childForField(child, "body") : child;
+      // The try block can stop partway, and a catch can start from anywhere in it.
+      if (child.type !== "catch_clause") {
+        analyzeStatement(child, cloneState(state, false, true), context, visited, depth);
+        return;
+      }
+      const block = childForField(child, "body");
       if (block !== undefined) {
-        analyzeStatement(block, isCatch ? cloneState(state, true) : state, context, visited, depth);
+        const catchState = cloneState(state, true);
+        parameterDeclarations(child).forEach((parameter) => {
+          const name = extractDeclaratorName(childForField(parameter, "declarator"));
+          if (name !== undefined) declareName(catchState, name, childForField(parameter, "type"));
+        });
+        analyzeStatement(block, catchState, context, visited, depth);
       }
     });
     return;
@@ -296,7 +378,96 @@ function analyzeStatement(
     return;
   }
 
+  // `label: ...` and `[[likely]] ...` wrap the statement they mark.
+  if (statement.type === "labeled_statement" || statement.type === "attributed_statement") {
+    statement.namedChildren
+      .filter((child) => child.type !== "statement_identifier" && child.type !== "attribute_declaration")
+      .forEach((child) => analyzeStatement(child, state, context, visited, depth));
+    return;
+  }
+
+  // Which branch of an `#if`, `#ifdef`, `#elif` or `#else` is compiled isn't known. Each is read on its
+  // own, what it assigns doesn't make anything past it forget, and a name one declares may hide the
+  // outer one, so assigning that name after it doesn't either.
+  if (preprocessorBranches.has(statement.type)) {
+    readPreprocessorBranch(statement, state, context, visited, depth);
+    statement
+      .descendantsOfType("declaration")
+      .filter((declaration) => isDirectlyInBranch(declaration, statement))
+      .forEach((declaration) => {
+        declaration.childrenForFieldName("declarator").forEach((declarator) => {
+          const binding = structuredBindingOf(declarator);
+          const names =
+            binding === undefined ?
+              [extractDeclaratorName(declarator)]
+            : binding.namedChildren.filter((part) => part.type === "identifier").map((part) => part.text);
+          names.forEach((name) => {
+            if (name !== undefined) state.mayHide.add(name);
+          });
+        });
+      });
+    return;
+  }
+
   walkExpression(statement, state, context, visited, depth);
+}
+
+/** The case of a switch-level statement: a case, or one marked `[[likely]]` or labeled. */
+function caseLabelOf(statement: SyntaxNode): SyntaxNode | undefined {
+  let node: SyntaxNode | undefined = statement;
+  while (node?.type === "attributed_statement" || node?.type === "labeled_statement") {
+    node = node.namedChildren.find(
+      (child) => child.type !== "attribute_declaration" && child.type !== "statement_identifier",
+    );
+  }
+  return node?.type === "case_statement" ? node : undefined;
+}
+
+/**
+ * The statements of each case a switch-level statement starts. tree-sitter puts a `[[likely]] case`
+ * or a labeled case inside the case before it, so it's split back out.
+ */
+function switchCases(statement: SyntaxNode): readonly (readonly SyntaxNode[])[] {
+  const caseNode = caseLabelOf(statement);
+  if (caseNode === undefined) {
+    return [];
+  }
+  const value = childForField(caseNode, "value");
+  const children = caseNode.namedChildren.filter((child) => child.id !== value?.id);
+  const next = children.findIndex((child) => caseLabelOf(child) !== undefined);
+  return next < 0 ? [children] : [children.slice(0, next), ...children.slice(next).flatMap(switchCases)];
+}
+
+/**
+ * A switch body's statements, grouped as they run: those before the first case, then each case's.
+ * tree-sitter ends a case at a preprocessor line, a `using` or a `static_assert`, and leaves the rest
+ * of it in the switch body, so a statement there belongs to the case before it.
+ */
+function switchBodyGroups(children: readonly SyntaxNode[]): readonly (readonly SyntaxNode[])[] {
+  const groups: SyntaxNode[][] = [[]];
+  children.forEach((child) => {
+    const cases = switchCases(child);
+    if (cases.length > 0) {
+      groups.push(...cases.map((statements) => [...statements]));
+    } else {
+      groups.at(-1)?.push(child);
+    }
+  });
+  return groups;
+}
+
+/** Whether a goto, or a case label inside a block, can jump into the middle of a block in `body`. */
+function jumpsPastAssignments(body: SyntaxNode): boolean {
+  return (
+    body.descendantsOfType("goto_statement").length > 0 ||
+    body.descendantsOfType("case_statement").some((caseNode) => {
+      let parent = caseNode.parent;
+      while (parent !== null && (parent.type === "case_statement" || caseLabelOf(parent) !== undefined)) {
+        parent = parent.parent;
+      }
+      return parent?.parent?.type !== "switch_statement";
+    })
+  );
 }
 
 function handleDeclaration(
@@ -313,69 +484,172 @@ function handleDeclaration(
 
     // The statement itself, or one nested in a condition: `if (auto x = ...; ...)`.
     if (child.type === "declaration") {
+      const type = childForField(child, "type");
       child.childrenForFieldName("declarator").forEach((declarator) => {
-        const declaredName = extractDeclaratorName(declarator);
-        if (declaredName !== undefined) {
-          state.declared.set(declaredName, childForField(child, "type")?.text ?? "");
-          // A new variable shadows any alias, constant or lambda from an outer scope.
-          state.aliases.delete(declaredName);
-          state.constants.delete(declaredName);
-          state.valueTypes.delete(declaredName);
-          state.keyTables.delete(declaredName);
-          state.lambdas.delete(declaredName);
-        }
+        const value = childForField(declarator.type === "init_declarator" ? declarator : child, "value");
+        // `auto [a, b] = ...` declares a and b, which have no type of their own.
+        const binding = structuredBindingOf(declarator);
+        const names =
+          binding === undefined ?
+            [extractDeclaratorName(declarator)]
+          : binding.namedChildren.filter((part) => part.type === "identifier").map((part) => part.text);
+        const declaredType = binding === undefined ? deducedType(type, value, state) : undefined;
+        names.forEach((name) => {
+          if (name !== undefined) declareName(state, name, declaredType);
+        });
       });
     }
 
     // `auto x = ...;` nests an init_declarator; a condition such as
     // `if (auto x = ...)` puts declarator/value directly on the declaration.
     const isConditionDeclaration = child.type === "declaration" && childForField(child, "value") !== undefined;
-    if (child.type !== "init_declarator" && !isConditionDeclaration) {
+    const declaration = isConditionDeclaration ? child : child.parent;
+    if ((child.type !== "init_declarator" && !isConditionDeclaration) || declaration === null) {
       return;
     }
 
-    const declaratorNode = childForField(child, "declarator");
+    const aliasName = extractDeclaratorName(childForField(child, "declarator"));
     const valueNode = childForField(child, "value");
-    const aliasName = extractDeclaratorName(declaratorNode);
-    if (aliasName === undefined || valueNode === undefined) {
-      return;
-    }
-
-    if (valueNode.type === "lambda_expression") {
-      state.lambdas.set(aliasName, valueNode);
-      return;
-    }
-
-    const keyTable = parseKeyTable(childForField(statement, "type"), valueNode, state);
-    if (keyTable !== undefined) {
-      state.keyTables.set(aliasName, keyTable);
-    }
-
-    const lookup = resolveParamLookup(valueNode, state);
-    if (lookup !== undefined) {
-      state.aliases.set(aliasName, lookup);
-      return;
-    }
-
-    const literalValue = resolveStringTokenNode(valueNode, state.constants);
-    if (literalValue !== undefined && (isConstantIdentifier(aliasName) || isConstDeclaration(statement))) {
-      state.constants.set(aliasName, literalValue);
-      state.debug(`const ${aliasName} = ${literalValue}`);
-    }
-
-    const resolved = resolveExpressionNode(valueNode, state.aliases, state.constants);
-    if (resolved !== undefined) {
-      state.aliases.set(aliasName, resolved);
-      state.debug(`alias ${aliasName} => ${resolved.location}:${normalizePathSegments(resolved.segments)}`);
-    }
-
-    const inferredType = resolveValueTypeNode(valueNode, state);
-    if (inferredType !== undefined) {
-      state.valueTypes.set(aliasName, inferredType);
+    if (aliasName !== undefined && valueNode !== undefined) {
+      bindInitializer(state, aliasName, valueNode, state, {
+        isConst: isConstDeclaration(declaration),
+        type: childForField(declaration, "type"),
+      });
     }
   });
 
   walkExpression(statement, state, context, visited, depth);
+}
+
+/** Whether `node` is a statement of `conditional`'s branches, rather than inside a block in one. */
+function isDirectlyInBranch(node: SyntaxNode, conditional: SyntaxNode): boolean {
+  for (let parent = node.parent; parent !== null && parent.id !== conditional.id; parent = parent.parent) {
+    const marksStatement = parent.type === "labeled_statement" || parent.type === "attributed_statement";
+    if (!preprocessorBranches.has(parent.type) && !marksStatement) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Reads one branch of a preprocessor conditional, and then the branches after it, each on its own. */
+function readPreprocessorBranch(
+  branch: SyntaxNode,
+  state: AnalysisState,
+  context: ExtractionContext,
+  visited: Set<string>,
+  depth: number,
+): void {
+  const alternative = childForField(branch, "alternative");
+  const header = new Set([childForField(branch, "name")?.id, childForField(branch, "condition")?.id]);
+  const branchState = cloneState(state, false, true);
+  branch.namedChildren
+    .filter((child) => !header.has(child.id) && child.id !== alternative?.id)
+    .forEach((child) => analyzeStatement(child, branchState, context, visited, depth));
+  if (alternative !== undefined) {
+    readPreprocessorBranch(alternative, state, context, visited, depth);
+  }
+}
+
+/** The `[a, b]` of `auto [a, b] = ...` or `auto& [a, b] = ...`, but not one inside the initializer. */
+function structuredBindingOf(declarator: SyntaxNode): SyntaxNode | undefined {
+  let node: SyntaxNode | undefined = declarator;
+  while (node !== undefined && node.type !== "structured_binding_declarator") {
+    node =
+      node.type === "init_declarator" ? childForField(node, "declarator")
+      : node.type === "reference_declarator" ? node.namedChildren[0]
+      : undefined;
+  }
+  return node;
+}
+
+/**
+ * Brings a variable into a scope: a local, an init-capture, or a lambda, catch or loop parameter.
+ * It hides whatever enclosing scopes knew about the name, and records the type it was declared with.
+ */
+function declareName(scope: AnalysisState, name: string, type: SyntaxNode | undefined): void {
+  scope.declared.set(name, type);
+  scope.aliases.delete(name);
+  scope.constants.delete(name);
+  scope.valueTypes.delete(name);
+  scope.keyTables.delete(name);
+  scope.lambdas.delete(name);
+}
+
+/** `std::move(x)` is still x. */
+function unwrapMove(node: SyntaxNode): SyntaxNode {
+  const normalized = unwrapExpressionNode(node);
+  const call = normalized.type === "call_expression" ? parseCallExpressionNode(normalized) : undefined;
+  const only = call?.arguments.length === 1 ? call.arguments[0] : undefined;
+  return call?.calleeName === "std::move" && only !== undefined ? only : node;
+}
+
+/** `auto y = x;`, `auto y{x}`, `auto y(x)` and `[y = std::move(x)]` have x's declared type. */
+function deducedType(
+  type: SyntaxNode | undefined,
+  value: SyntaxNode | undefined,
+  source: AnalysisState,
+): SyntaxNode | undefined {
+  const isAuto = type === undefined || type.type === "placeholder_type_specifier";
+  const isWrapped = value?.type === "initializer_list" || value?.type === "argument_list";
+  const initializer = isWrapped && value.namedChildCount === 1 ? value.namedChildren[0] : value;
+  const copied = initializer === undefined ? undefined : extractIdentifierName(unwrapMove(initializer));
+  return isAuto && copied !== undefined ? (declaredTypeOf(source, copied) ?? type) : type;
+}
+
+function declaredTypeOf(state: AnalysisState, name: string): SyntaxNode | undefined {
+  for (let scope: AnalysisState | undefined = state; scope !== undefined; scope = scope.parent) {
+    if (scope.declared.has(name)) {
+      return scope.declared.get(name);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Binds what a variable's initializer holds: a lambda, a table of keys, a parameter lookup, a
+ * string (for a constant), a request alias or a value type. `source` is where the initializer is
+ * evaluated: the declaring scope, or for an init-capture, the scope that makes the lambda.
+ */
+function bindInitializer(
+  scope: AnalysisState,
+  name: string,
+  valueNode: SyntaxNode,
+  source: AnalysisState,
+  { isConst, type }: { readonly isConst: boolean; readonly type: SyntaxNode | undefined },
+): void {
+  if (valueNode.type === "lambda_expression") {
+    scope.lambdas.set(name, valueNode);
+    return;
+  }
+
+  const keyTable = parseKeyTable(type, valueNode, source);
+  if (keyTable !== undefined) {
+    scope.keyTables.set(name, keyTable);
+  }
+
+  const lookup = resolveParamLookup(valueNode, source);
+  if (lookup !== undefined) {
+    scope.aliases.set(name, lookup);
+    return;
+  }
+
+  const literalValue = resolveStringTokenNode(valueNode, source.constants);
+  if (literalValue !== undefined && (isConstantIdentifier(name) || isConst)) {
+    scope.constants.set(name, literalValue);
+    scope.debug(`const ${name} = ${literalValue}`);
+  }
+
+  const resolved = resolveExpressionNode(valueNode, source.aliases, source.constants);
+  if (resolved !== undefined) {
+    scope.aliases.set(name, resolved);
+    scope.debug(`alias ${name} => ${resolved.location}:${normalizePathSegments(resolved.segments)}`);
+  }
+
+  const inferredType = resolveValueTypeNode(valueNode, source);
+  if (inferredType !== undefined) {
+    scope.valueTypes.set(name, inferredType);
+  }
 }
 
 function handleExpression(
@@ -413,12 +687,13 @@ function handleForRangeLoop(
     return;
   }
 
+  // The range is evaluated before the loop variable exists, so `for (auto& x : x["items"])` reads the outer x.
+  const resolved = resolveLoopItemTarget(iterableNode, state.aliases, state.constants);
+  // `for (const Option<Foo>& op : ops)` declares op an Option<Foo>. The parts of a structured
+  // binding have no type of their own.
   for (const name of bindingNames ?? [aliasName ?? ""]) {
-    scopedState.declared.set(name, "");
-    scopedState.aliases.delete(name);
-    scopedState.constants.delete(name);
+    declareName(scopedState, name, bindingNames === undefined ? childForField(statement, "type") : undefined);
   }
-  const resolved = resolveLoopItemTarget(iterableNode, scopedState.aliases, scopedState.constants);
   if (resolved !== undefined && aliasName !== undefined) {
     scopedState.aliases.set(aliasName, resolved);
     state.debug(`loop ${aliasName} => ${resolved.location}:${normalizePathSegments(resolved.segments)}`);
@@ -502,14 +777,17 @@ function handleForLoop(
 ): void {
   const scopedState = cloneState(state);
   const body = childForField(statement, "body");
+  const update = childForField(statement, "update");
   statement.namedChildren
-    .filter((child) => body === undefined || child.id !== body.id)
+    .filter((child) => child.id !== body?.id && child.id !== update?.id)
     .forEach((child) => {
       analyzeOptionalDeclaration(child, scopedState, context, visited, depth);
     });
   if (body !== undefined) {
     analyzeStatement(body, cloneState(scopedState, true), context, visited, depth);
   }
+  // The update runs after each pass through the body, and only if the body ran.
+  analyzeOptionalDeclaration(update, cloneState(scopedState, false, true), context, visited, depth);
 }
 
 function analyzeOptionalDeclaration(
@@ -537,21 +815,17 @@ function walkExpression(
     }
 
     if (currentNode.type === "lambda_expression") {
-      analyzeLambda(currentNode, state, context, visited, depth, new Map(), new Map());
+      // Init-captures are evaluated where the lambda is made.
+      lambdaInitCaptures(currentNode).forEach(({ value }) => walkExpression(value, state, context, visited, depth));
+      const closure = makeClosure(currentNode, state);
+      state.closures.set(currentNode.id, closure);
+      analyzeLambdaBody(currentNode, enterLambda(closure, state), context, visited, depth, new Map(), new Map());
       return false;
     }
 
     if (currentNode.type === "assignment_expression") {
-      collectAssignmentExpression(currentNode, state);
-      // Storing into the params map or body is the server's doing, not a client parameter.
-      // The right side is evaluated first, so it still reads the client's value.
-      const rightNode = childForField(currentNode, "right");
-      if (rightNode !== undefined && isRequestDataWrite(currentNode, state)) {
-        walkExpression(rightNode, state, context, visited, depth);
-        recordBodyWrite(currentNode, rightNode, state, depth);
-        return false;
-      }
-      return;
+      walkAssignment(currentNode, state, context, visited, depth);
+      return false;
     }
 
     if (currentNode.type === "call_expression") {
@@ -569,6 +843,35 @@ function walkExpression(
       collectSubscriptExpression(currentNode, state);
     }
   });
+}
+
+/**
+ * C++ evaluates the right side, then the left, and only then stores, so `KEY = body[KEY]` reads the
+ * key KEY held and `x = x["a"]` reads a from x's old value.
+ */
+function walkAssignment(
+  assignment: SyntaxNode,
+  state: AnalysisState,
+  context: ExtractionContext,
+  visited: Set<string>,
+  depth: number,
+): void {
+  const leftNode = childForField(assignment, "left");
+  const rightNode = childForField(assignment, "right");
+  // Storing into the params map or body is the server's doing, not a client parameter.
+  if (rightNode !== undefined && isRequestDataWrite(assignment, state)) {
+    collectAssignmentExpression(assignment, state);
+    walkExpression(rightNode, state, context, visited, depth);
+    recordBodyWrite(assignment, rightNode, state, depth);
+    return;
+  }
+  if (rightNode !== undefined) {
+    walkExpression(rightNode, state, context, visited, depth);
+  }
+  if (leftNode !== undefined) {
+    walkExpression(leftNode, state, context, visited, depth);
+  }
+  collectAssignmentExpression(assignment, state);
 }
 
 function isRequestDataWrite(assignment: SyntaxNode, state: AnalysisState): boolean {
@@ -642,6 +945,11 @@ function collectAssignmentExpression(node: SyntaxNode, state: AnalysisState): vo
   const inferredType = resolveValueTypeNode(rightNode, state);
   const aliasName = leftNode === undefined ? undefined : extractIdentifierName(leftNode);
   if (aliasName !== undefined) {
+    // `KEY += suffix;` or `KEY = compute();`: KEY no longer holds the string it was declared with.
+    // Only an assignment that is a statement of its own certainly runs: one nested in a condition, an
+    // operand or an argument may be skipped or run in another order. `Config::KEY = ...` assigns
+    // another variable.
+    if (isWholeStatement(node) && !isQualifiedName(leftNode)) forgetString(state, aliasName);
     // `it = req->params.find("y")` moves the iterator to y; any other value leaves no parameter behind it.
     const lookup = resolveParamLookup(rightNode, state);
     const resolved = lookup ?? resolveExpressionNode(rightNode, state.aliases, state.constants);
@@ -815,7 +1123,7 @@ function collectCallExpression(node: SyntaxNode, state: AnalysisState, context: 
     }
   }
 
-  const helperDefinition = findCallDefinition(callInfo, callScope(state, context.functions));
+  const helperDefinition = findCallDefinition(callInfo, callScope(state, context));
   if (helperDefinition !== undefined) {
     collectArgumentTypeHints(node, callInfo.arguments, helperDefinition, state);
   }
@@ -1033,7 +1341,7 @@ function collectHelperCallExpression(
     return;
   }
 
-  const helperDefinition = findCallDefinition(callInfo, callScope(state, context.functions));
+  const helperDefinition = findCallDefinition(callInfo, callScope(state, context));
   if (helperDefinition === undefined) {
     return;
   }
@@ -1075,7 +1383,8 @@ function collectLambdaCall(
 ): void {
   const boundAliases = new Map<string, AliasTarget>();
   const boundStrings = new Map<string, string>();
-  lambdaParameterNames(lambda).forEach((name, index) => {
+  parameterDeclarations(childForField(lambda, "declarator")).forEach((parameter, index) => {
+    const name = extractDeclaratorName(childForField(parameter, "declarator"));
     const argument = argumentsList[index];
     if (argument === undefined || name === undefined) return;
     const boundString = resolveStringTokenNode(argument, state.constants);
@@ -1091,22 +1400,55 @@ function collectLambdaCall(
   if (boundAliases.size === 0 && boundStrings.size === 0) {
     return;
   }
-  // The body also reads the aliases it captures, so they belong in the key.
+  const scopedState = enterLambda(state.closures.get(lambda.id) ?? makeClosure(lambda, state), state);
+  // The body also reads the aliases and strings it captures, so they belong in the key.
   const visitKey = `lambda@${serializeVisitKey(
     `${state.definition.qualifiedName}:${lambda.startIndex}`,
-    new Map([...state.aliases, ...boundAliases]),
-    boundStrings,
+    new Map([...scopedState.aliases, ...boundAliases]),
+    new Map([...scopedState.constants, ...boundStrings]),
   )}`;
   if (visited.has(visitKey) || depth >= context.maxCallDepth) {
     return;
   }
   visited.add(visitKey);
-  analyzeLambda(lambda, state, context, visited, depth + 1, boundAliases, boundStrings);
+  analyzeLambdaBody(lambda, scopedState, context, visited, depth + 1, boundAliases, boundStrings);
 }
 
-function analyzeLambda(
+/**
+ * The scope a lambda's body runs in. Its names resolve where it was made, and its copies hold what
+ * they held then. A variable it captures by reference holds what it holds where the lambda runs.
+ */
+function enterLambda(closure: Closure, runsAt: AnalysisState): AnalysisState {
+  const scope = cloneState(closure.scope, true);
+  const declaredLater = new Set([...closure.scope.declared.keys()].filter((name) => !closure.declaredThen.has(name)));
+  if (runsAt !== closure.scope) {
+    const names = new Set([...bindingNames(runsAt), ...bindingNames(closure.scope)]);
+    names.forEach((name) => {
+      if (!declaredLater.has(name) && declaringScope(runsAt, name) === declaringScope(closure.scope, name)) {
+        copyBinding(runsAt, scope, name);
+      }
+    });
+  }
+  // A variable declared where the lambda was made, but after it, doesn't hide the one the lambda saw,
+  // which holds what it holds now.
+  declaredLater.forEach((name) => {
+    scope.declared.set(
+      name,
+      closure.scope.parent === undefined ? undefined : declaredTypeOf(closure.scope.parent, name),
+    );
+    copyBinding(closure.scope.parent ?? closure.copies, scope, name);
+  });
+  closure.copies.declared.forEach((type, name) => {
+    scope.declared.set(name, type);
+    copyBinding(closure.copies, scope, name);
+  });
+  return scope;
+}
+
+/** Analyzes a lambda's body, with its parameters bound to the arguments of a call. */
+function analyzeLambdaBody(
   lambda: SyntaxNode,
-  state: AnalysisState,
+  scopedState: AnalysisState,
   context: ExtractionContext,
   visited: Set<string>,
   depth: number,
@@ -1117,26 +1459,109 @@ function analyzeLambda(
   if (body === undefined) {
     return;
   }
-
-  const scopedState = cloneState(state, true);
-  lambdaParameterNames(lambda).forEach((name) => {
+  parameterDeclarations(childForField(lambda, "declarator")).forEach((parameter) => {
+    const name = extractDeclaratorName(childForField(parameter, "declarator"));
     if (name === undefined) return;
-    scopedState.declared.set(name, "");
-    scopedState.aliases.delete(name);
-    scopedState.constants.delete(name);
-    scopedState.valueTypes.delete(name);
+    declareName(scopedState, name, childForField(parameter, "type"));
+    const alias = boundAliases.get(name);
+    if (alias !== undefined) scopedState.aliases.set(name, alias);
+    const value = boundStrings.get(name);
+    if (value !== undefined) scopedState.constants.set(name, value);
   });
-  boundAliases.forEach((target, name) => scopedState.aliases.set(name, target));
-  boundStrings.forEach((value, name) => scopedState.constants.set(name, value));
   analyzeBlock(body, scopedState, context, visited, depth);
 }
 
-/** Parameter names in order; undefined marks an unnamed parameter. */
-function lambdaParameterNames(lambda: SyntaxNode): readonly (string | undefined)[] {
-  const parameters = childForField(lambda, "declarator")
-    ?.namedChildren.find((child) => child.type === "parameter_list")
-    ?.namedChildren.filter((child) => child.type.endsWith("parameter_declaration"));
-  return (parameters ?? []).map((parameter) => extractDeclaratorName(childForField(parameter, "declarator")));
+/** Records where a lambda is made and what it copies there: `[KEY]`, `[=]`, and init-captures. */
+function makeClosure(lambda: SyntaxNode, state: AnalysisState): Closure {
+  const copies = cloneState(state, true);
+  ownCopiedCaptures(copies, lambda, state);
+  const isMutable = isMutableLambda(lambda);
+  lambdaInitCaptures(lambda).forEach(({ name, value, byReference }) => {
+    declareName(copies, name, deducedType(undefined, value, state));
+    // A copy can't change inside a lambda that isn't mutable.
+    bindInitializer(copies, name, value, state, { isConst: !byReference && !isMutable, type: undefined });
+  });
+  return { scope: state, copies, declaredThen: new Set(state.declared.keys()) };
+}
+
+/** The variables a scope knows something about. */
+function bindingNames(state: AnalysisState): readonly string[] {
+  return [
+    ...state.aliases.keys(),
+    ...state.constants.keys(),
+    ...state.valueTypes.keys(),
+    ...state.keyTables.keys(),
+    ...state.lambdas.keys(),
+  ];
+}
+
+/** Gives `to` what `from` knows about one variable, and nothing else it knew. */
+function copyBinding(from: AnalysisState, to: AnalysisState, name: string): void {
+  const copy = <V>(source: ReadonlyMap<string, V>, target: Map<string, V>): void => {
+    const value = source.get(name);
+    if (value === undefined) target.delete(name);
+    else target.set(name, value);
+  };
+  copy(from.aliases, to.aliases);
+  copy(from.constants, to.constants);
+  copy(from.valueTypes, to.valueTypes);
+  copy(from.keyTables, to.keyTables);
+  copy(from.lambdas, to.lambdas);
+}
+
+/**
+ * `[KEY]` and `[=]` copy enclosing variables into the lambda. Each copy starts with what the
+ * variable held, but assigning to it in a mutable lambda leaves the variable alone.
+ */
+function ownCopiedCaptures(scope: AnalysisState, lambda: SyntaxNode, enclosing: AnalysisState): void {
+  const captures = childForField(lambda, "captures")?.namedChildren ?? [];
+  const isByReference = (capture: SyntaxNode): boolean => capture.previousSibling?.type === "&";
+  const named = captures.filter((capture) => capture.type === "identifier");
+  named
+    .filter((capture) => !isByReference(capture))
+    .forEach((capture) => scope.declared.set(capture.text, declaredTypeOf(enclosing, capture.text)));
+  if (!captures.some((capture) => capture.type === "lambda_default_capture" && capture.text === "=")) {
+    return;
+  }
+  const byReference = new Set(named.filter(isByReference).map((capture) => capture.text));
+  for (let outer: AnalysisState | undefined = enclosing; outer !== undefined; outer = outer.parent) {
+    outer.declared.forEach((type, name) => {
+      if (!byReference.has(name) && !scope.declared.has(name)) scope.declared.set(name, type);
+    });
+  }
+}
+
+/** `[key = compute()]` and `[&key = other]` declare key inside the lambda. */
+function lambdaInitCaptures(
+  lambda: SyntaxNode,
+): readonly { readonly name: string; readonly value: SyntaxNode; readonly byReference: boolean }[] {
+  return (childForField(lambda, "captures")?.namedChildren ?? []).flatMap((capture) => {
+    const name = capture.type === "lambda_capture_initializer" ? childForField(capture, "left") : undefined;
+    const value = name === undefined ? undefined : childForField(capture, "right");
+    return name?.type === "identifier" && value !== undefined ?
+        [{ name: name.text, value, byReference: capture.children.some((child) => child.type === "&") }]
+      : [];
+  });
+}
+
+function isMutableLambda(lambda: SyntaxNode): boolean {
+  return (
+    childForField(lambda, "declarator")?.namedChildren.some(
+      (child) => child.type === "type_qualifier" && child.text === "mutable",
+    ) ?? false
+  );
+}
+
+function isWholeStatement(assignment: SyntaxNode): boolean {
+  let parent = assignment.parent;
+  while (parent?.type === "parenthesized_expression") parent = parent.parent;
+  return parent?.type === "expression_statement";
+}
+
+function isQualifiedName(node: SyntaxNode | undefined): boolean {
+  let current = node;
+  while (current?.type === "parenthesized_expression") current = current.namedChildren[0];
+  return current?.type === "qualified_identifier";
 }
 
 function isConstDeclaration(declaration: SyntaxNode): boolean {
@@ -1263,32 +1688,150 @@ function assignInScope(state: AnalysisState, name: string, apply: (scope: Analys
   }
 }
 
-function callScope(state: AnalysisState, functions: ReadonlyMap<string, FunctionDefinition>): CallScope {
+/**
+ * `KEY = ...` or `KEY += ...`: KEY no longer holds its string, here and out to the scope that owns
+ * it, but only where the assignment certainly ran. Past a branch, loop body, case, try block, catch
+ * or lambda, an enclosing scope keeps the string, since the assignment may not have happened.
+ */
+function forgetString(state: AnalysisState, name: string): void {
+  if (state.jumpsPastAssignments) {
+    return;
+  }
+  for (let scope: AnalysisState | undefined = state; scope !== undefined; scope = scope.parent) {
+    scope.constants.delete(name);
+    if (scope.declared.has(name) || scope.mayHide.has(name) || scope.mayNotRun || scope.isolatesForgets) {
+      return;
+    }
+  }
+}
+
+/** The innermost scope from here out that declares the name. */
+function declaringScope(state: AnalysisState, name: string): AnalysisState | undefined {
+  for (let scope: AnalysisState | undefined = state; scope !== undefined; scope = scope.parent) {
+    if (scope.declared.has(name)) {
+      return scope;
+    }
+  }
+  return undefined;
+}
+
+function callScope(state: AnalysisState, context: ExtractionContext): CallScope {
   return {
-    functions,
+    functions: context.functions,
+    classBases: context.classBases,
+    localClassBases: (className, at) => localClassBases(state, className, at, context),
+    isTypeAlias: (written) => isAliasName(written, context.typeAliasNames, localAliasNames(state)),
+    withoutAliasQualifier: (written) => withoutAliasQualifier(written, context.typeAliasNames, localAliasNames(state)),
     callerName: state.definition.qualifiedName,
-    declaredType: (name) => {
-      for (let scope: AnalysisState | undefined = state; scope !== undefined; scope = scope.parent) {
-        const typeText = scope.declared.get(name);
-        if (typeText !== undefined) {
-          return typeText;
-        }
-      }
-      return undefined;
-    },
+    isTemplateParameter: (name, at) => templateParametersAt(state, at).includes(name),
+    declaredType: (name) => declaredTypeOf(state, name),
     isTracked: (node) => resolveExpressionNode(node, state.aliases, state.constants) !== undefined,
   };
 }
 
-function cloneState(state: AnalysisState, mayNotRun = false): AnalysisState {
+/** The template type parameters at `at`: the function's in its own text, and a template lambda's in its body. */
+function templateParametersAt(state: AnalysisState, at: SyntaxNode): readonly string[] {
+  return [...(isInFunction(at) ? state.definition.templateParameters : []), ...lambdaTemplateParameters(at)];
+}
+
+/**
+ * The bases of a class the function being analyzed defines, such as a local visitor, when a name
+ * written at `at` refers to it: it's defined before `at` in a block around it. Its own bases are
+ * looked up where it's defined.
+ */
+function localClassBases(
+  state: AnalysisState,
+  className: string,
+  at: SyntaxNode,
+  context: ExtractionContext,
+): { readonly bases: ClassBases; readonly at: SyntaxNode } | undefined {
+  const visible = parseCppCached(state.definition.fullText)
+    .descendantsOfType(["class_specifier", "struct_specifier"])
+    .filter((specifier) => {
+      const name = childForField(specifier, "name");
+      const qualified =
+        name === undefined ? undefined : [...enclosingScopeNames(specifier), writtenTypeName(name)].join("::");
+      return qualified === className && childForField(specifier, "body") !== undefined && isVisibleAt(specifier, at);
+    });
+  const definitions = visible.map((specifier) =>
+    knownBases(
+      writtenBaseNames(specifier),
+      templateParametersAt(state, specifier),
+      context.typeAliasNames,
+      localAliasNames(state),
+    ),
+  );
+  // Definitions in an `#if` and its `#else`, or in nested blocks, can disagree; which one is meant isn't known then.
+  const specifier = visible.at(-1);
+  const agree = definitions.every((bases) => String(bases) === String(definitions[0]));
+  return specifier === undefined ? undefined : { bases: agree ? (definitions[0] ?? []) : "unknown", at: specifier };
+}
+
+/** Nodes whose children are statements in order. */
+const statementLists: ReadonlySet<string> = new Set(["compound_statement", "case_statement", ...preprocessorBranches]);
+
+/**
+ * Whether a definition is in a block, case or preprocessor branch around `at`, before it. One in a
+ * preprocessor branch is also there after the conditional, when that branch is compiled.
+ */
+function isVisibleAt(definition: SyntaxNode, at: SyntaxNode): boolean {
+  let statement = definition;
+  for (;;) {
+    while (statement.parent !== null && !statementLists.has(statement.parent.type)) {
+      statement = statement.parent;
+    }
+    const list = statement.parent;
+    if (list === null) {
+      return false;
+    }
+    if (isAncestorOf(list, at)) {
+      return statement.endIndex <= at.startIndex;
+    }
+    if (!preprocessorBranches.has(list.type)) {
+      return false;
+    }
+    statement = list;
+  }
+}
+
+function isAncestorOf(ancestor: SyntaxNode, node: SyntaxNode): boolean {
+  for (let current: SyntaxNode | null = node; current !== null; current = current.parent) {
+    if (current.id === ancestor.id) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Every name an alias in the function being analyzed declares; it counts only there. */
+function localAliasNames(state: AnalysisState): ReadonlySet<string> {
+  let names = localAliasNamesByText.get(state.definition.fullText);
+  if (names === undefined) {
+    names = new Set(
+      parseCppCached(state.definition.fullText)
+        .descendantsOfType(["alias_declaration", "type_definition", "namespace_alias_definition"])
+        .flatMap((declaration) => aliasNames(declaration)),
+    );
+    localAliasNamesByText.set(state.definition.fullText, names);
+  }
+  return names;
+}
+
+const localAliasNamesByText = new Map<string, ReadonlySet<string>>();
+
+function cloneState(state: AnalysisState, mayNotRun = false, isolatesForgets = false): AnalysisState {
   return {
     aliases: new Map(state.aliases),
     constants: new Map(state.constants),
     valueTypes: new Map(state.valueTypes),
     parent: state,
     mayNotRun,
-    declared: new Map<string, string>(),
+    declared: new Map<string, SyntaxNode | undefined>(),
+    isolatesForgets,
+    jumpsPastAssignments: state.jumpsPastAssignments,
     lambdas: new Map(state.lambdas),
+    mayHide: new Set<string>(),
+    closures: state.closures,
     keyTables: new Map(state.keyTables),
     definition: state.definition,
     collector: state.collector,

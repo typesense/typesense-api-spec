@@ -6,14 +6,14 @@ import type {
   AliasTarget,
   DebugConfig,
   ExtractionContext,
-  FunctionDefinition,
   RouteExtraction,
   RouteRegistration,
+  SourceIndex,
 } from "./types.js";
 
 export function extractRouteData(
   route: RouteRegistration,
-  functions: ReadonlyMap<string, FunctionDefinition>,
+  { functions, classBases, typeAliasNames }: SourceIndex,
   constants: ReadonlyMap<string, string>,
   maxCallDepth: number,
   debugConfig: DebugConfig,
@@ -48,6 +48,8 @@ export function extractRouteData(
     boundStrings: new Map<string, string>(),
     constants,
     functions,
+    classBases,
+    typeAliasNames,
     diagnostics,
     maxCallDepth,
     pathParamNames: new Set(initialPathParams.map((parameter) => parameter.canonicalPath)),
