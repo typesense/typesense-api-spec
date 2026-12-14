@@ -225,6 +225,23 @@ export interface FunctionDefinition {
   readonly fullText: string;
   readonly source: SourceLocation;
   readonly parameters: readonly FunctionParameter[];
+  /** The type parameters of a template function or method, as T in `template <typename T>`. */
+  readonly templateParameters: readonly string[];
+}
+
+/** A class's base classes, or "unknown" when one is named through an alias or a template parameter. */
+export type ClassBases = readonly string[] | "unknown";
+
+export interface SourceIndex {
+  /** Each definition under its qualified name, every shorter suffix of it, and `name#arity`. */
+  readonly functions: ReadonlyMap<string, FunctionDefinition>;
+  /**
+   * The base classes of each class the indexed source defines outside a function, under its name
+   * with its namespaces.
+   */
+  readonly classBases: ReadonlyMap<string, ClassBases>;
+  /** Every name an alias outside a function declares: `using Op = ...;`, `typedef ... Op;`, `namespace ts = ...;`. */
+  readonly typeAliasNames: ReadonlySet<string>;
 }
 
 export interface AliasTarget {
@@ -252,6 +269,8 @@ export interface ExtractionContext {
   readonly boundStrings: ReadonlyMap<string, string>;
   readonly constants: ReadonlyMap<string, string>;
   readonly functions: ReadonlyMap<string, FunctionDefinition>;
+  readonly classBases: ReadonlyMap<string, ClassBases>;
+  readonly typeAliasNames: ReadonlySet<string>;
   readonly diagnostics: DiagnosticCollector;
   readonly maxCallDepth: number;
   readonly pathParamNames: ReadonlySet<string>;
