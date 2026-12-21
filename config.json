@@ -48,12 +48,6 @@
       {
         "route": "GET /collections/:collection/documents/export",
         "location": "query",
-        "path": "batch_size",
-        "reason": "Not in the v30.2 docs for this endpoint, left out in #122."
-      },
-      {
-        "route": "GET /collections/:collection/documents/export",
-        "location": "query",
         "path": "validate_field_names",
         "reason": "Not in the v30.2 docs for this endpoint, left out in #122."
       },
